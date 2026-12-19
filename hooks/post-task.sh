@@ -17,7 +17,7 @@ description="$(printf '%s' "$INPUT" | jq -r '(.tool_input.description // "")' 2>
 agent_name="$(printf '%s' "$INPUT" | jq -r '(.tool_input.subagent_type // "unknown")' 2>/dev/null || printf 'unknown')"
 tool_output="$(printf '%s' "$INPUT" | jq -r '(.tool_output // "")' 2>/dev/null || printf '')"
 result_length="$(printf '%s' "$tool_output" | wc -c | tr -d '[:space:]')"
-invocation_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || printf '')"
+invocation_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || printf '')"
 timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 if [ -z "${agent_name}" ] || [ "${agent_name}" = "null" ]; then
@@ -49,13 +49,56 @@ if [[ -n "$bead_id" ]]; then
 fi
 
 mkdir -p "$DATA_DIR" >/dev/null 2>&1 || true
-# Only run full init if DB doesn't exist or schema is outdated (user_version < 2)
-if [[ ! -f "$DB_PATH" ]] || [[ "$(sqlite3 "$DB_PATH" 'PRAGMA user_version;' 2>/dev/null)" != "2" ]]; then
+
+# Verify DB exists, user_version >= 7, and agent_runs has all required columns.
+# Single fast SQLite query preserves healthy v7 and v9+ fast paths while repairing
+# schema drift at v7 (e.g., v2 DB upgraded by analyze.connect_db without bead_id/phase,
+# or v7 DB missing agent_runs).
+_ran_init=0
+_need_init=0
+if [[ ! -f "$DB_PATH" ]]; then
+    _need_init=1
+else
+    _schema_state="$(sqlite3 "$DB_PATH" ".timeout 5000" \
+      "SELECT (SELECT user_version FROM pragma_user_version), \
+              (SELECT COUNT(*) FROM pragma_table_info('agent_runs') \
+               WHERE name IN ('timestamp','session_id','agent_name','subagent_type','description','invocation_id','result_length','bead_id','phase'));" \
+      2>/dev/null || true)"
+    _uv="${_schema_state%%|*}"
+    _req_cols="${_schema_state#*|}"
+    if [[ "$_schema_state" != *"|"* ]] || [[ ! "$_uv" =~ ^[0-9]+$ ]] || [[ ! "$_req_cols" =~ ^[0-9]+$ ]] \
+       || (( _uv < 7 )) || (( _req_cols < 9 )); then
+        _need_init=1
+    fi
+fi
+
+if (( _need_init )); then
+    _ran_init=1
     bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
 fi
 
+_sql_timestamp="$(printf "%s" "$timestamp" | sed "s/'/''/g")"
+_sql_session_id="$(printf "%s" "$session_id" | sed "s/'/''/g")"
+_sql_agent_name="$(printf "%s" "$agent_name" | sed "s/'/''/g")"
+if [ -n "$subagent_type" ]; then
+  _sql_subagent_type="'$(printf "%s" "$subagent_type" | sed "s/'/''/g")'"
+else
+  _sql_subagent_type="NULL"
+fi
+if [ -n "$description" ]; then
+  _sql_description="'$(printf "%s" "$description" | sed "s/'/''/g")'"
+else
+  _sql_description="NULL"
+fi
+_sql_invocation_id="$(printf "%s" "$invocation_id" | sed "s/'/''/g")"
+_sql_bead_id="$(printf "%s" "$bead_id" | sed "s/'/''/g")"
+_sql_phase="$(printf "%s" "$phase" | sed "s/'/''/g")"
+
 insert_status=0
-sqlite3 "$DB_PATH" <<SQL >/dev/null 2>&1 || insert_status=$?
+insert_err=""
+_run_insert() {
+  insert_status=0
+  insert_err="$(sqlite3 "$DB_PATH" <<SQL 2>&1 >/dev/null
 PRAGMA busy_timeout=5000;
 INSERT INTO agent_runs (
   timestamp,
@@ -68,36 +111,57 @@ INSERT INTO agent_runs (
   bead_id,
   phase
 ) VALUES (
-  '$(printf "%s" "$timestamp" | sed "s/'/''/g")',
-  '$(printf "%s" "$session_id" | sed "s/'/''/g")',
-  '$(printf "%s" "$agent_name" | sed "s/'/''/g")',
-  $(if [ -n "$subagent_type" ]; then printf "'%s'" "$(printf "%s" "$subagent_type" | sed "s/'/''/g")"; else printf "NULL"; fi),
-  $(if [ -n "$description" ]; then printf "'%s'" "$(printf "%s" "$description" | sed "s/'/''/g")"; else printf "NULL"; fi),
-  '$(printf "%s" "$invocation_id" | sed "s/'/''/g")',
+  '${_sql_timestamp}',
+  '${_sql_session_id}',
+  '${_sql_agent_name}',
+  ${_sql_subagent_type},
+  ${_sql_description},
+  '${_sql_invocation_id}',
   ${result_length},
-  '$(printf "%s" "$bead_id" | sed "s/'/''/g")',
-  '$(printf "%s" "$phase" | sed "s/'/''/g")'
+  '${_sql_bead_id}',
+  '${_sql_phase}'
 );
 SQL
+)" || insert_status=$?
+}
 
-if [ "$insert_status" -ne 0 ]; then
-  jq -cn \
-    --arg timestamp "$timestamp" \
-    --arg session_id "$session_id" \
-    --arg agent_name "$agent_name" \
-    --arg subagent_type "$subagent_type" \
-    --arg description "$description" \
-    --arg invocation_id "$invocation_id" \
-    --argjson result_length "$result_length" \
-    '{
-      timestamp: $timestamp,
-      session_id: $session_id,
-      agent_name: $agent_name,
-      subagent_type: $subagent_type,
-      description: $description,
-      invocation_id: $invocation_id,
-      result_length: $result_length
-    }' >> "$FAILED_INSERTS_PATH" 2>/dev/null || true
+_run_insert
+
+# Bounded one-shot repair + retry if insert failed due to missing table/column.
+if [ "$insert_status" -ne 0 ] && [ "$_ran_init" -eq 0 ] \
+   && [[ "$insert_err" == *"no such table"* || "$insert_err" == *"no such column"* || "$insert_err" == *"has no column named"* ]]; then
+  _ran_init=1
+  bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
+  _run_insert
+fi
+
+if [ "$insert_status" -ne 0 ] && [ -d "$DATA_DIR" ] \
+   && { [ -w "$DATA_DIR" ] || { [ -f "$FAILED_INSERTS_PATH" ] && [ -w "$FAILED_INSERTS_PATH" ]; }; }; then
+  _fb_err=""
+  if ! _fb_err="$({
+    jq -cn \
+      --arg timestamp "$timestamp" \
+      --arg session_id "$session_id" \
+      --arg agent_name "$agent_name" \
+      --arg subagent_type "$subagent_type" \
+      --arg description "$description" \
+      --arg invocation_id "$invocation_id" \
+      --argjson result_length "$result_length" \
+      '{
+        timestamp: $timestamp,
+        session_id: $session_id,
+        agent_name: $agent_name,
+        subagent_type: $subagent_type,
+        description: $description,
+        invocation_id: $invocation_id,
+        result_length: $result_length
+      }' >> "$FAILED_INSERTS_PATH"
+  } 2>&1)"; then
+    _ins_msg="${insert_err//$'\n'/; }"
+    _fb_msg="${_fb_err//$'\n'/; }"
+    printf 'interstat: post-task insert failed (%s) and fallback append to %s failed (%s)\n' \
+      "${_ins_msg:-exit $insert_status}" "$FAILED_INSERTS_PATH" "${_fb_msg:-write error}" >&2
+  fi
 fi
 
 # Emit budget alert to interband if sprint budget tracking is active

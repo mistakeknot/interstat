@@ -1,7 +1,9 @@
 #!/usr/bin/env bats
 
 setup() {
-  export HOME="$(mktemp -d)"
+  ORIG_HOME="$HOME"
+  TEST_DIR="$(mktemp -d)"
+  export HOME="$TEST_DIR"
   export SID="bats-ptall-$$-$BATS_TEST_NUMBER"
   HOOK="$(cd "$BATS_TEST_DIRNAME/../hooks" && pwd)/post-tool-all.sh"
   DB="$HOME/.claude/interstat/metrics.db"
@@ -9,7 +11,8 @@ setup() {
 
 teardown() {
   rm -f /tmp/interstat-seq-"$SID" /tmp/interstat-prev-tool-"$SID"
-  rm -rf "$HOME"
+  export HOME="$ORIG_HOME"
+  rm -rf "$TEST_DIR"
 }
 
 @test "a PostToolUse payload with no tool_output is recorded as success" {
