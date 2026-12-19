@@ -4,6 +4,7 @@
 PLUGIN_DIR="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
 
 setup() {
+  ORIG_HOME="$HOME"
   TEST_DIR=$(mktemp -d)
   export HOME="$TEST_DIR"
   export DB_DIR="$TEST_DIR/.claude/interstat"
@@ -15,6 +16,7 @@ setup() {
 }
 
 teardown() {
+  export HOME="$ORIG_HOME"
   rm -rf "$TEST_DIR"
 }
 
