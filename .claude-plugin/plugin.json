@@ -6,6 +6,7 @@
     "name": "MK"
   },
   "skills": [
+    "./skills/aleph-cost",
     "./skills/analyze",
     "./skills/report",
     "./skills/status",

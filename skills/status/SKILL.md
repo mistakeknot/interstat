@@ -1,19 +1,11 @@
 ---
 name: interstat-status
-description: "Show collection progress and pending parse status"
+description: Deprecated compatibility shim redirecting to interstat:aleph-cost (status mode).
 user_invocable: true
 ---
 
-# interstat:status
+# interstat:status (Compatibility Shim)
 
-Show how many agent runs have been captured and progress toward the 50-run baseline.
+> **Deprecated:** `interstat:status` has been consolidated into **`interstat:aleph-cost`** (`status` mode). Load and follow `interstat:aleph-cost` instead.
 
-## Usage
-
-Invoke when the user wants to check data collection progress.
-
-## Behavior
-
-1. Run `bash ${CLAUDE_PLUGIN_ROOT}/scripts/status.sh`
-2. Present the output to the user
-3. If pending parse count is high, suggest running `/interstat:interstat-analyze`
+Fallback: run `bash "${CLAUDE_PLUGIN_ROOT}/scripts/status.sh"`.
