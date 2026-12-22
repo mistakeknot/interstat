@@ -511,7 +511,7 @@ def test_f3_replay_merge_trigger_swallow_is_rejected_not_lost(tmp_path: Path, tr
     [
         (
             "post-task.sh",
-            "agent_runs",
+            "agent_invocations",
             "failed_inserts.jsonl",
             {
                 "hook_event_name": "PostToolUse",
@@ -662,6 +662,18 @@ def test_f4b_direct_hook_after_transcript_merges_without_duplicate(tmp_path: Pat
         extra_env={"CLAVAIN_BEAD_ID": "bead-race", "CLAVAIN_PHASE": "review"},
     )
 
+    # Directly after post-task.sh: fact is stored in agent_invocations, no duplicate
+    # row in agent_runs (ON CONFLICT DO NOTHING), and no fallback queue written.
+    fb = data_dir / "failed_inserts.jsonl"
+    assert not fb.exists() or fb.read_text(encoding="utf-8").strip() == ""
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM agent_runs WHERE session_id='sess-race'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM agent_invocations WHERE session_id='sess-race' AND agent_id='race01'").fetchone()[0] == 1
+    conn.close()
+
+    # Next analysis reconciles the session from facts into the single matched row.
+    assert analyze.main(["--backfill", "--db", str(db_path), "--conversations-dir", str(conv_dir)]) == 0
+
     conn = sqlite3.connect(str(db_path))
     core_rows = conn.execute(
         "SELECT agent_name, invocation_id, total_tokens FROM agent_runs WHERE session_id='sess-race'"
@@ -673,7 +685,6 @@ def test_f4b_direct_hook_after_transcript_merges_without_duplicate(tmp_path: Pat
     ).fetchone()
     conn.close()
     assert extra == ("toolu_race01", "race01", "bead-race", "matched")
-    fb = data_dir / "failed_inserts.jsonl"
     assert not fb.exists() or fb.read_text(encoding="utf-8").strip() == ""
 
 
@@ -1355,9 +1366,12 @@ def test_exact_id_variants_via_post_task_hook_both_orders(tmp_path: Path, id_mod
 
 
 def test_f3_direct_post_task_merge_trigger_and_invocations_trigger_queue_cleanly(tmp_path: Path):
-    """Trigger swallowing UPDATE on agent_runs during direct post-task merge, or swallowing
-    INSERT on agent_invocations, rolls back both tables and queues the event."""
-    # Case 1: BEFORE UPDATE OF invocation_id during direct post-task merge after transcript
+    """Direct post-task stores the fact in agent_invocations and uses ON CONFLICT DO NOTHING
+    on agent_runs, so an UPDATE trigger on agent_runs never rejects the call; reconciliation
+    then catches the swallowed UPDATE. Swallowing INSERT on agent_invocations rolls back both
+    tables and queues the event."""
+    # Case 1: BEFORE UPDATE OF invocation_id on agent_runs: direct post-task stores fact directly,
+    # and reconcile_session catches the swallowed UPDATE rather than silently accepting it.
     env1, db1, data1, _ = _make_env(tmp_path / "c1")
     conv1 = tmp_path / "conv1"
     _write_subagent(
@@ -1384,9 +1398,12 @@ def test_f3_direct_post_task_merge_trigger_and_invocations_trigger_queue_cleanly
         },
         env1,
     )
-    assert (data1 / "failed_inserts.jsonl").is_file()
+    fb1 = data1 / "failed_inserts.jsonl"
+    assert not fb1.exists() or fb1.read_text(encoding="utf-8").strip() == ""
     conn = sqlite3.connect(str(db1))
-    assert conn.execute("SELECT COUNT(*) FROM agent_invocations").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM agent_invocations").fetchone()[0] == 1
+    with pytest.raises(sqlite3.DatabaseError):
+        analyze.reconcile_session(conn, "sess-dm")
     conn.close()
 
     # Case 2: BEFORE INSERT RAISE(IGNORE) on agent_invocations rolls back and queues

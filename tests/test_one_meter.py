@@ -249,10 +249,10 @@ def test_analyze_matches_hook_rows_by_exact_id_and_leaves_no_id_unmatched(tmp_pa
     assert len(parsed) == 3
 
 
-def test_backfill_preserves_legacy_rows_without_name_adoption_and_prints_coverage_receipt(tmp_path, failed_inserts, capsys):
+def test_backfill_adopts_legacy_rows_once_and_prints_a_coverage_receipt(tmp_path, failed_inserts, capsys):
     db = tmp_path / "metrics.db"
     conn = sqlite3.connect(str(db))
-    # Build a pre-v8 (v7) DB containing legacy rows without source_path / exact IDs.
+    # Build a pre-v8 (v7) DB containing pathless legacy rows.
     conn.executescript(
         """
         CREATE TABLE agent_runs (
@@ -268,37 +268,42 @@ def test_backfill_preserves_legacy_rows_without_name_adoption_and_prints_coverag
         PRAGMA user_version = 7;
         """
     )
+    # Row 1: pathless main-session row (exact session_id -> adopted in place, old values saved to history).
     insert_legacy_row(conn, "S1", "main-session", model="claude-fable-5-1", inp=1, out=1, cost_usd=0.5, ts="2026-09-02T18:00:06.000Z")
-    insert_legacy_row(conn, "S1", "general-purpose", model="claude-sonnet-5", inp=1, out=1, cost_usd=0.5,
+    # Row 2: pathless subagent row adapted from dummy inp=1,out=1 to SUB_B's exact token totals matching
+    # its 2026-09-02T12:00:00.000Z end time (v8 adopts pathless subagents only on exact end+token match, never by name).
+    insert_legacy_row(conn, "S1", "general-purpose", model="claude-sonnet-5", inp=300, out=400, cost_usd=0.5,
                       ts="2026-09-02T12:00:00.000Z", subagent_type="general-purpose")
+    # Row 3: missing transcript stays pathless with its original tokens intact.
     insert_legacy_row(conn, "GONE", "main-session", model="claude-opus-5", inp=7, out=7, cost_usd=0.1, ts="2026-08-01T00:00:00.000Z")
     conn.close()
     assert analyze.main(["--backfill", "--db", str(db), "--conversations-dir", str(PROJECTS)]) == 0
     receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert receipt == {
         "rows_before": 3,
-        "rows_after": 6,
+        "rows_after": 4,
         "transcripts_seen": 3,
         "transcripts_stored": 3,
-        "rows_without_source_path": 3,
+        "rows_without_source_path": 1,
         "rows_ttl_unreported": 1,
+        "transcript_copies": 0,
+        "pathless_rows_missing_fact": 0,
+        "possible_duplicate_legacy_rows": 0,
+        "possible_duplicate_legacy_tokens": 0,
     }
     conn = connect(db)
     rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM agent_runs ORDER BY id")}
-    # Legacy rows are marked legacy and never overwritten by name matching.
-    for leg_id in (1, 2, 3):
-        assert rows[leg_id]["is_legacy"] == 1 and rows[leg_id]["match_status"] == "legacy"
-        assert rows[leg_id]["source_path"] is None
-    by_sp = {r["source_path"]: r for r in rows.values() if r["source_path"]}
-    assert set(by_sp) == {str(S1), str(SUB_A), str(SUB_B)}
-    assert (by_sp[str(S1)]["input_tokens"], by_sp[str(S1)]["output_tokens"]) == (35, 450)
-    assert by_sp[str(SUB_A)]["input_tokens"] == 100
-    assert by_sp[str(SUB_B)]["input_tokens"] == 300
+    assert rows[1]["source_path"] == str(S1) and (rows[1]["input_tokens"], rows[1]["output_tokens"]) == (35, 450)
+    assert rows[2]["source_path"] == str(SUB_B) and rows[2]["input_tokens"] == 300
+    assert rows[3]["source_path"] is None and rows[3]["session_id"] == "GONE" and rows[3]["input_tokens"] == 7
+    assert rows[4]["source_path"] == str(SUB_A) and rows[4]["input_tokens"] == 100
+    hist_reasons = [r[0] for r in conn.execute("SELECT reason FROM agent_runs_history ORDER BY id").fetchall()]
+    assert sorted(hist_reasons) == ["legacy_main_adopted", "legacy_subagent_adopted"]
     conn.close()
     # Second backfill is idempotent: no new rows created.
     assert analyze.main(["--backfill", "--db", str(db), "--conversations-dir", str(PROJECTS)]) == 0
     receipt2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert receipt2["rows_before"] == 6 and receipt2["rows_after"] == 6
+    assert receipt2["rows_before"] == 4 and receipt2["rows_after"] == 4
 
 
 # --- reports: by model, by lane, by day from the breakdown; legacy rows still counted ----

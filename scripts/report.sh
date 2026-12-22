@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DB="${HOME}/.claude/interstat/metrics.db"
+DB="${INTERSTAT_DB:-${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}/metrics.db}"
 DAYS="${1:-7}"
 
 if [[ ! -f "$DB" ]]; then
@@ -16,17 +16,48 @@ SAMPLE_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM agent_runs WHERE total_tokens
 TOTAL_TOKENS=$(sqlite3 "$DB" "SELECT COALESCE(SUM(total_tokens), 0) FROM agent_runs WHERE total_tokens IS NOT NULL${CUTOFF:+ AND timestamp >= '$CUTOFF'}")
 SUBAGENT_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM agent_runs WHERE total_tokens IS NOT NULL AND agent_name <> 'main-session'${CUTOFF:+ AND timestamp >= '$CUTOFF'}")
 
+POSSIBLE_DUP_ROWS=0
+POSSIBLE_DUP_TOKENS=0
+HAS_LEGACY_COLS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM pragma_table_info('agent_runs') WHERE name IN ('source_path','is_legacy')" 2>/dev/null || echo "0")
+if [[ "$HAS_LEGACY_COLS" -eq 2 ]]; then
+  IFS='|' read -r POSSIBLE_DUP_ROWS POSSIBLE_DUP_TOKENS <<< "$(sqlite3 -separator '|' "$DB" "
+    SELECT COUNT(*), COALESCE(SUM(r.total_tokens), 0)
+    FROM agent_runs r
+    WHERE r.source_path IS NULL
+      AND r.is_legacy = 1
+      AND r.total_tokens IS NOT NULL
+      ${CUTOFF:+AND r.timestamp >= '$CUTOFF'}
+      AND EXISTS (
+        SELECT 1 FROM agent_runs t
+        WHERE t.session_id = r.session_id
+          AND t.source_path IS NOT NULL
+          AND (
+            (r.agent_name = 'main-session' AND t.agent_name = 'main-session')
+            OR (r.agent_name <> 'main-session' AND t.agent_name <> 'main-session')
+          )
+      )
+  ")"
+fi
+
 echo "=== Interstat Token Efficiency Report (last ${DAYS} days) ==="
 echo ""
 
 if [[ "$SAMPLE_COUNT" -lt 10 ]]; then
   echo "Insufficient data: $SAMPLE_COUNT runs with token data (need at least 10)."
   echo "Run /interstat:interstat-analyze to parse conversation JSONL files."
+  if [[ "${POSSIBLE_DUP_ROWS:-0}" -gt 0 ]]; then
+    printf "  Possible duplicates of older rows: %s (%s tokens)\n" \
+      "$POSSIBLE_DUP_ROWS" "$(echo "$POSSIBLE_DUP_TOKENS" | sed ':a;s/\B[0-9]\{3\}\>/,&/;ta')"
+  fi
   exit 0
 fi
 
 printf "  Runs with token data: %s (%s subagent dispatches)\n" "$SAMPLE_COUNT" "$SUBAGENT_COUNT"
 printf "  Total tokens:         %s\n" "$(echo "$TOTAL_TOKENS" | sed ':a;s/\B[0-9]\{3\}\>/,&/;ta')"
+if [[ "${POSSIBLE_DUP_ROWS:-0}" -gt 0 ]]; then
+  printf "  Possible duplicates of older rows: %s (%s tokens)\n" \
+    "$POSSIBLE_DUP_ROWS" "$(echo "$POSSIBLE_DUP_TOKENS" | sed ':a;s/\B[0-9]\{3\}\>/,&/;ta')"
+fi
 echo ""
 
 # Subagent type breakdown (the key new section)

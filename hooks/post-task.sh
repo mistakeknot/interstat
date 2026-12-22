@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# PostToolUse:Task|Agent hook — capture agent dispatch events into SQLite
-# Uses exact-ID database upserts (tool_use_id / agent_id) and same-transaction
-# write verification so no event is duplicated or silently dropped by triggers.
+# PostToolUse:Task|Agent hook — capture agent dispatch events into SQLite.
+# Stores and verifies the immutable call fact in agent_invocations, and writes a
+# convenience unmatched row to agent_runs with ON CONFLICT DO NOTHING until the
+# next analysis reconciles the session from facts.
 set -uo pipefail
 trap 'exit 0' ERR
 
@@ -178,8 +179,8 @@ warning_reason="$INTERSTAT_RESOLVED_WARNING"
 
 mkdir -p "$DATA_DIR" >/dev/null 2>&1 || true
 
-# Verify DB exists, user_version >= 8, agent_runs has all required v8 columns, and
-# agent_invocations table exists. Distinguishes lock/unrecoverable errors from drift.
+# Verify DB exists, user_version >= 8, agent_runs has required v8 columns, and
+# agent_invocations exists. Distinguishes lock/unrecoverable errors from drift.
 _ran_init=0
 _need_init=0
 _skip_db_write=0
@@ -255,117 +256,6 @@ _sql_phase="${phase//\'/\'\'}"
 _warn_sql=""
 interstat_warning_sql_var _warn_sql "$warning_reason" "$timestamp" "$session_id"
 
-_wins_expr="(agent_runs.hook_timestamp IS NULL
-  OR excluded.hook_timestamp < agent_runs.hook_timestamp
-  OR (excluded.hook_timestamp = agent_runs.hook_timestamp
-      AND COALESCE(excluded.invocation_id, '') < COALESCE(agent_runs.invocation_id, '')))"
-
-_conflict_update="
-  timestamp = CASE
-    WHEN agent_runs.source_path IS NOT NULL THEN agent_runs.timestamp
-    WHEN ${_wins_expr} THEN excluded.hook_timestamp
-    ELSE agent_runs.timestamp
-  END,
-  invocation_id = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.invocation_id
-    WHEN ${_wins_expr} THEN excluded.invocation_id
-    ELSE agent_runs.invocation_id
-  END,
-  hook_timestamp = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.hook_timestamp
-    WHEN ${_wins_expr} THEN excluded.hook_timestamp
-    ELSE agent_runs.hook_timestamp
-  END,
-  hook_bead_id = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.hook_bead_id
-    WHEN ${_wins_expr} THEN excluded.hook_bead_id
-    ELSE agent_runs.hook_bead_id
-  END,
-  hook_phase = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.hook_phase
-    WHEN ${_wins_expr} THEN excluded.hook_phase
-    ELSE agent_runs.hook_phase
-  END,
-  subagent_type = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.subagent_type
-    WHEN ${_wins_expr} THEN excluded.subagent_type
-    ELSE agent_runs.subagent_type
-  END,
-  description = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.description
-    WHEN ${_wins_expr} THEN excluded.description
-    ELSE agent_runs.description
-  END,
-  result_length = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.result_length
-    WHEN ${_wins_expr} THEN excluded.result_length
-    ELSE agent_runs.result_length
-  END,
-  agent_id = COALESCE(agent_runs.agent_id, excluded.agent_id),
-  tool_use_id = CASE
-    WHEN agent_runs.source_path IS NOT NULL AND agent_runs.tool_use_id IS NOT NULL THEN agent_runs.tool_use_id
-    WHEN ${_wins_expr} THEN COALESCE(excluded.tool_use_id, agent_runs.tool_use_id)
-    ELSE COALESCE(agent_runs.tool_use_id, excluded.tool_use_id)
-  END,
-  agent_name = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.agent_name
-    WHEN agent_runs.source_path IS NOT NULL THEN COALESCE(
-      NULLIF(CASE WHEN ${_wins_expr} THEN excluded.subagent_type ELSE agent_runs.subagent_type END, ''),
-      NULLIF(agent_runs.transcript_agent_type, ''),
-      NULLIF(COALESCE(agent_runs.agent_id, excluded.agent_id), ''),
-      CASE WHEN ${_wins_expr} THEN excluded.agent_name ELSE agent_runs.agent_name END
-    )
-    WHEN ${_wins_expr} THEN excluded.agent_name
-    ELSE agent_runs.agent_name
-  END,
-  bead_id = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.bead_id
-    WHEN agent_runs.source_path IS NULL THEN CASE WHEN ${_wins_expr} THEN excluded.hook_bead_id ELSE agent_runs.bead_id END
-    WHEN excluded.hook_bead_id != ''
-      AND julianday(excluded.hook_timestamp) BETWEEN julianday(COALESCE(agent_runs.run_started_at, agent_runs.timestamp)) - (5.0 / 1440.0)
-                                                 AND julianday(agent_runs.timestamp) + (5.0 / 1440.0)
-      AND NOT EXISTS (
-        SELECT 1 FROM agent_run_usage u
-        WHERE u.run_id = agent_runs.id AND u.day != substr(excluded.hook_timestamp, 1, 10)
-      )
-    THEN CASE
-      WHEN COALESCE(agent_runs.bead_id, '') = '' THEN excluded.hook_bead_id
-      WHEN agent_runs.bead_id = excluded.hook_bead_id THEN agent_runs.bead_id
-      ELSE 'ambiguous'
-    END
-    ELSE agent_runs.bead_id
-  END,
-  phase = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.phase
-    WHEN agent_runs.source_path IS NULL THEN CASE WHEN ${_wins_expr} THEN excluded.hook_phase ELSE agent_runs.phase END
-    WHEN excluded.hook_bead_id != ''
-      AND julianday(excluded.hook_timestamp) BETWEEN julianday(COALESCE(agent_runs.run_started_at, agent_runs.timestamp)) - (5.0 / 1440.0)
-                                                 AND julianday(agent_runs.timestamp) + (5.0 / 1440.0)
-      AND NOT EXISTS (
-        SELECT 1 FROM agent_run_usage u
-        WHERE u.run_id = agent_runs.id AND u.day != substr(excluded.hook_timestamp, 1, 10)
-      )
-    THEN CASE
-      WHEN COALESCE(agent_runs.bead_id, '') = '' THEN excluded.hook_phase
-      WHEN agent_runs.bead_id = excluded.hook_bead_id THEN agent_runs.phase
-      ELSE ''
-    END
-    ELSE agent_runs.phase
-  END,
-  match_status = CASE
-    WHEN agent_runs.is_legacy = 1 THEN agent_runs.match_status
-    WHEN agent_runs.source_path IS NOT NULL THEN 'matched'
-    ELSE 'unmatched_hook'
-  END"
-
-if [ -n "$agent_id" ]; then
-    _run_lookup="session_id = '${_sql_session_id}' AND agent_id = ${_sql_agent_id}"
-elif [ -n "$tool_use_id" ]; then
-    _run_lookup="session_id = '${_sql_session_id}' AND tool_use_id = ${_sql_tool_use_id}"
-else
-    _run_lookup="invocation_id = '${_sql_invocation_id}' AND is_legacy = 0"
-fi
-
 _event_sql="CREATE TEMP TABLE _interstat_verify (ok INTEGER NOT NULL CHECK(ok = 1));
 INSERT INTO agent_invocations (
   invocation_id, session_id, tool_use_id, agent_id,
@@ -429,45 +319,8 @@ INSERT INTO agent_runs (
   ${_sql_tool_use_id}, ${_sql_agent_id}, '${_sql_timestamp}', '${_sql_bead_id}', '${_sql_phase}',
   'unmatched_hook', 0
 )
-ON CONFLICT(session_id, agent_id) WHERE agent_id IS NOT NULL DO UPDATE SET ${_conflict_update}
-ON CONFLICT(session_id, tool_use_id) WHERE tool_use_id IS NOT NULL DO UPDATE SET ${_conflict_update}
-ON CONFLICT(invocation_id) WHERE invocation_id IS NOT NULL AND is_legacy = 0 DO UPDATE SET ${_conflict_update};
+ON CONFLICT DO NOTHING;
 
-INSERT INTO _interstat_verify
-SELECT EXISTS (
-  SELECT 1 FROM agent_runs
-  WHERE ${_run_lookup}
-    AND is_legacy = 0
-    AND hook_timestamp IS NOT NULL
-    AND match_status = CASE WHEN source_path IS NOT NULL THEN 'matched' ELSE 'unmatched_hook' END
-    AND (
-      (
-        invocation_id = '${_sql_invocation_id}'
-        AND hook_timestamp = '${_sql_timestamp}'
-        AND subagent_type IS ${_sql_subagent_type}
-        AND description IS ${_sql_description}
-        AND result_length = ${result_length}
-        AND hook_bead_id = '${_sql_bead_id}'
-        AND hook_phase = '${_sql_phase}'
-        AND (source_path IS NOT NULL OR (bead_id = '${_sql_bead_id}' AND phase = '${_sql_phase}'))
-        AND (${_sql_tool_use_id} IS NULL OR tool_use_id IS NOT NULL)
-        AND (${_sql_agent_id} IS NULL OR agent_id = ${_sql_agent_id})
-      )
-      OR (
-        ${_sql_agent_id} IS NOT NULL
-        AND EXISTS (
-          SELECT 1 FROM agent_invocations ai
-          WHERE ai.session_id = agent_runs.session_id
-            AND ai.agent_id = agent_runs.agent_id
-            AND ai.hook_timestamp = agent_runs.hook_timestamp
-            AND ai.invocation_id IS agent_runs.invocation_id
-            AND (ai.hook_timestamp < '${_sql_timestamp}'
-                 OR (ai.hook_timestamp = '${_sql_timestamp}'
-                     AND COALESCE(ai.invocation_id, '') < '${_sql_invocation_id}'))
-        )
-      )
-    )
-);
 DROP TABLE _interstat_verify;"
 
 _run_tx() {
