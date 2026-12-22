@@ -2,6 +2,11 @@
 """
 Classify tool selection failures into categories: discovery, sequencing, scale.
 
+Only classifies confirmed failures (`outcome = 'failure'`), never `'unknown'`
+or historical unverified `'error'` rows. Unknown outcomes are excluded from
+scale failure-rate denominators so unobservable hook results neither inflate
+nor dilute failure rates.
+
 Usage:
     python3 classify-failures.py --session-id=<id>    # Classify one session
     python3 classify-failures.py --all-unclassified    # Classify all unclassified
@@ -17,11 +22,12 @@ import sys
 DB_PATH = os.path.expanduser("~/.claude/interstat/metrics.db")
 
 
-def get_db():
-    if not os.path.exists(DB_PATH):
-        print(f"Database not found: {DB_PATH}", file=sys.stderr)
+def get_db(db_path=None):
+    path = db_path or os.environ.get("INTERSTAT_DB") or DB_PATH
+    if not os.path.exists(path):
+        print(f"Database not found: {path}", file=sys.stderr)
         sys.exit(1)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
@@ -36,18 +42,18 @@ def get_session_events(conn, session_id):
 
 
 def get_unclassified_failures(conn, session_id=None):
-    """Get failure events that need classification."""
+    """Get confirmed failure events that need classification (excludes 'unknown')."""
     if session_id:
         return conn.execute(
             """SELECT * FROM tool_selection_events
-               WHERE session_id = ? AND outcome != 'success' AND failure_category IS NULL
+               WHERE session_id = ? AND outcome = 'failure' AND failure_category IS NULL
                ORDER BY seq""",
             (session_id,),
         ).fetchall()
     else:
         return conn.execute(
             """SELECT * FROM tool_selection_events
-               WHERE outcome != 'success' AND failure_category IS NULL
+               WHERE outcome = 'failure' AND failure_category IS NULL
                ORDER BY session_id, seq""",
         ).fetchall()
 
@@ -143,9 +149,11 @@ def classify_scale(event, all_events):
     session_events = [e for e in all_events if e["session_id"] == event["session_id"]]
 
     unique_tools = len(set(e["tool_name"] for e in session_events))
-    total_events = len(session_events)
-    failure_events = [e for e in session_events if e["outcome"] != "success"]
-    failure_rate = len(failure_events) / total_events if total_events > 0 else 0
+    known_events = [
+        e for e in session_events if e["outcome"] in ("success", "failure")
+    ]
+    failure_events = [e for e in known_events if e["outcome"] == "failure"]
+    failure_rate = len(failure_events) / len(known_events) if known_events else 0
 
     # Signal: session has many unique tools AND above-average failure rate
     if unique_tools > 40 and failure_rate > 0.05:
@@ -202,25 +210,26 @@ def main():
     parser.add_argument(
         "--dry-run", action="store_true", help="Preview without updating DB"
     )
+    parser.add_argument("--db", help="Override metrics.db path")
     args = parser.parse_args()
 
     if not args.session_id and not args.all_unclassified:
         parser.print_help()
         sys.exit(1)
 
-    conn = get_db()
+    conn = get_db(args.db)
 
-    # Get unclassified failures
+    # Get unclassified confirmed failures
     failures = get_unclassified_failures(conn, args.session_id)
     if not failures:
         print("No unclassified failures found.")
+        conn.close()
         return
 
     # Get all events for context (needed for cross-event heuristics)
     if args.session_id:
         all_events = get_session_events(conn, args.session_id)
     else:
-        # For batch mode, get events per session
         session_ids = set(f["session_id"] for f in failures)
         all_events = []
         for sid in session_ids:

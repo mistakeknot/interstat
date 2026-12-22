@@ -3,15 +3,15 @@
 # Usage: bash failure-query.sh <mode> [--limit=N] [--session-id=ID]
 #
 # Modes:
-#   summary             — Count by failure_category
-#   by-tool             — Failure count per tool_name
-#   by-session          — Failure rate per session
+#   summary             — Count by failure_category (confirmed failures only)
+#   by-tool             — Failure count per tool_name (unknowns excluded from rate)
+#   by-session          — Failure rate per session (unknowns excluded from rate)
 #   scale-correlation   — Failure rate bucketed by unique tool count
 #   recent              — Last N failure events (default 20)
 #   raw                 — All events for a session (requires --session-id)
 set -euo pipefail
 
-DB_PATH="${HOME}/.claude/interstat/metrics.db"
+DB_PATH="${INTERSTAT_DB:-${HOME}/.claude/interstat/metrics.db}"
 
 if [ ! -f "$DB_PATH" ]; then
     echo '{"error":"database not found"}' >&2
@@ -39,7 +39,7 @@ SELECT
     outcome,
     COUNT(*) as count
 FROM tool_selection_events
-WHERE outcome != 'success'
+WHERE outcome = 'failure'
 GROUP BY failure_category, outcome
 ORDER BY count DESC;
 SQL
@@ -51,9 +51,19 @@ SQL
 SELECT
     tool_name,
     COUNT(*) as total_calls,
-    SUM(CASE WHEN outcome != 'success' THEN 1 ELSE 0 END) as failures,
-    ROUND(100.0 * SUM(CASE WHEN outcome != 'success' THEN 1 ELSE 0 END) / COUNT(*), 1) as failure_pct,
-    GROUP_CONCAT(DISTINCT failure_category) as categories
+    SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) as known_calls,
+    SUM(CASE WHEN outcome = 'unknown' THEN 1 ELSE 0 END) as unknown_calls,
+    SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END) as failures,
+    CASE
+        WHEN SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) > 0
+        THEN ROUND(
+            100.0 * SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END)
+            / SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END),
+            1
+        )
+        ELSE NULL
+    END as failure_pct,
+    GROUP_CONCAT(DISTINCT CASE WHEN outcome = 'failure' THEN failure_category END) as categories
 FROM tool_selection_events
 GROUP BY tool_name
 HAVING failures > 0
@@ -68,10 +78,20 @@ SQL
 SELECT
     session_id,
     COUNT(*) as total_events,
+    SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) as known_events,
+    SUM(CASE WHEN outcome = 'unknown' THEN 1 ELSE 0 END) as unknown_events,
     COUNT(DISTINCT tool_name) as unique_tools,
-    SUM(CASE WHEN outcome != 'success' THEN 1 ELSE 0 END) as failures,
-    ROUND(100.0 * SUM(CASE WHEN outcome != 'success' THEN 1 ELSE 0 END) / COUNT(*), 1) as failure_pct,
-    GROUP_CONCAT(DISTINCT failure_category) as categories,
+    SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END) as failures,
+    CASE
+        WHEN SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) > 0
+        THEN ROUND(
+            100.0 * SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END)
+            / SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END),
+            1
+        )
+        ELSE NULL
+    END as failure_pct,
+    GROUP_CONCAT(DISTINCT CASE WHEN outcome = 'failure' THEN failure_category END) as categories,
     MIN(timestamp) as first_event,
     bead_id
 FROM tool_selection_events
@@ -89,8 +109,10 @@ WITH session_stats AS (
     SELECT
         session_id,
         COUNT(*) as total_events,
+        SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) as known_events,
+        SUM(CASE WHEN outcome = 'unknown' THEN 1 ELSE 0 END) as unknown_events,
         COUNT(DISTINCT tool_name) as unique_tools,
-        SUM(CASE WHEN outcome != 'success' THEN 1 ELSE 0 END) as failures
+        SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END) as failures
     FROM tool_selection_events
     GROUP BY session_id
 )
@@ -104,8 +126,14 @@ SELECT
     END as tool_range,
     COUNT(*) as sessions,
     SUM(total_events) as total_events,
+    SUM(known_events) as known_events,
+    SUM(unknown_events) as unknown_events,
     SUM(failures) as total_failures,
-    ROUND(100.0 * SUM(failures) / SUM(total_events), 2) as failure_pct,
+    CASE
+        WHEN SUM(known_events) > 0
+        THEN ROUND(100.0 * SUM(failures) / SUM(known_events), 2)
+        ELSE NULL
+    END as failure_pct,
     ROUND(AVG(unique_tools), 1) as avg_unique_tools
 FROM session_stats
 GROUP BY tool_range
@@ -121,7 +149,7 @@ SELECT
     outcome, error_message, failure_category, failure_signals,
     preceding_tool, bead_id
 FROM tool_selection_events
-WHERE outcome != 'success'
+WHERE outcome = 'failure'
 ORDER BY id DESC
 LIMIT ${LIMIT};
 SQL

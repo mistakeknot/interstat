@@ -15,6 +15,11 @@ from pathlib import Path
 from claude_usage import iter_requests
 from cost import calc_cost, get_pricing
 
+try:
+    import resolve_bead
+except ImportError:
+    resolve_bead = None  # type: ignore[assignment]
+
 RECENT_WINDOW_SECONDS = 5 * 60
 DEFAULT_DB_PATH = Path.home() / ".claude" / "interstat" / "metrics.db"
 DEFAULT_CONVERSATIONS_DIR = Path.home() / ".claude" / "projects"
@@ -275,7 +280,40 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def upsert_agent_run(conn: sqlite3.Connection, run: dict[str, object], parsed_at: str) -> None:
+def _has_bead_columns(conn: sqlite3.Connection) -> bool:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_runs)").fetchall()}
+    return "bead_id" in cols and "phase" in cols
+
+
+def _resolve_session_attribution(session_id: str) -> tuple[str, str, str]:
+    if resolve_bead is None:
+        return ("", "", "")
+    try:
+        res = resolve_bead.resolve_session(
+            session_id=session_id,
+            refresh_if_stale=True,
+            write_cache=True,
+        )
+        return (
+            str(res.get("bead_id") or ""),
+            str(res.get("phase") or ""),
+            str(res.get("warning") or ""),
+        )
+    except Exception:
+        return ("", "", "")
+
+
+def upsert_agent_run(
+    conn: sqlite3.Connection,
+    run: dict[str, object],
+    parsed_at: str,
+    bead_id: str = "",
+    phase: str = "",
+    has_bead_cols: bool | None = None,
+) -> None:
+    if has_bead_cols is None:
+        has_bead_cols = _has_bead_columns(conn)
+
     existing = conn.execute(
         "SELECT id FROM agent_runs WHERE source_path = ? LIMIT 1",
         (run["source_path"],),
@@ -310,55 +348,111 @@ def upsert_agent_run(conn: sqlite3.Connection, run: dict[str, object], parsed_at
             keep_name = hook_row[1]
 
     if existing is not None:
-        conn.execute(
-            """
-            UPDATE agent_runs
-            SET timestamp = ?,
-                agent_name = ?,
-                input_tokens = ?,
-                output_tokens = ?,
-                cache_read_tokens = ?,
-                cache_creation_tokens = ?,
-                total_tokens = ?,
-                model = ?,
-                api_equivalent_cost_usd = ?,
-                pricing_unknowns = ?,
-                source_path = ?,
-                parsed_at = ?
-            WHERE id = ?
-            """,
-            (
-                run["timestamp"],
-                keep_name or run["agent_name"],
-                run["input_tokens"],
-                run["output_tokens"],
-                run["cache_read_tokens"],
-                run["cache_creation_tokens"],
-                run["total_tokens"],
-                run["model"],
-                run["api_equivalent_cost_usd"],
-                run["pricing_unknowns"],
-                run["source_path"],
-                parsed_at,
-                existing[0],
-            ),
-        )
+        if has_bead_cols:
+            conn.execute(
+                """
+                UPDATE agent_runs
+                SET timestamp = ?,
+                    agent_name = ?,
+                    input_tokens = ?,
+                    output_tokens = ?,
+                    cache_read_tokens = ?,
+                    cache_creation_tokens = ?,
+                    total_tokens = ?,
+                    model = ?,
+                    api_equivalent_cost_usd = ?,
+                    pricing_unknowns = ?,
+                    source_path = ?,
+                    parsed_at = ?,
+                    bead_id = CASE WHEN COALESCE(bead_id, '') = '' THEN ? ELSE bead_id END,
+                    phase = CASE WHEN COALESCE(phase, '') = '' THEN ? ELSE phase END
+                WHERE id = ?
+                """,
+                (
+                    run["timestamp"],
+                    keep_name or run["agent_name"],
+                    run["input_tokens"],
+                    run["output_tokens"],
+                    run["cache_read_tokens"],
+                    run["cache_creation_tokens"],
+                    run["total_tokens"],
+                    run["model"],
+                    run["api_equivalent_cost_usd"],
+                    run["pricing_unknowns"],
+                    run["source_path"],
+                    parsed_at,
+                    bead_id,
+                    phase,
+                    existing[0],
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE agent_runs
+                SET timestamp = ?,
+                    agent_name = ?,
+                    input_tokens = ?,
+                    output_tokens = ?,
+                    cache_read_tokens = ?,
+                    cache_creation_tokens = ?,
+                    total_tokens = ?,
+                    model = ?,
+                    api_equivalent_cost_usd = ?,
+                    pricing_unknowns = ?,
+                    source_path = ?,
+                    parsed_at = ?
+                WHERE id = ?
+                """,
+                (
+                    run["timestamp"],
+                    keep_name or run["agent_name"],
+                    run["input_tokens"],
+                    run["output_tokens"],
+                    run["cache_read_tokens"],
+                    run["cache_creation_tokens"],
+                    run["total_tokens"],
+                    run["model"],
+                    run["api_equivalent_cost_usd"],
+                    run["pricing_unknowns"],
+                    run["source_path"],
+                    parsed_at,
+                    existing[0],
+                ),
+            )
         run_id = int(existing[0])
     else:
-        cursor = conn.execute(
-            """INSERT INTO agent_runs (
-                timestamp, session_id, agent_name, input_tokens, output_tokens,
-                cache_read_tokens, cache_creation_tokens, total_tokens, model,
-                api_equivalent_cost_usd, pricing_unknowns, source_path, parsed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                run["timestamp"], run["session_id"], run["agent_name"],
-                run["input_tokens"], run["output_tokens"], run["cache_read_tokens"],
-                run["cache_creation_tokens"], run["total_tokens"], run["model"],
-                run["api_equivalent_cost_usd"], run["pricing_unknowns"],
-                run["source_path"], parsed_at,
-            ),
-        )
+        if has_bead_cols:
+            cursor = conn.execute(
+                """INSERT INTO agent_runs (
+                    timestamp, session_id, agent_name, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_tokens, model,
+                    api_equivalent_cost_usd, pricing_unknowns, source_path, parsed_at,
+                    bead_id, phase
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run["timestamp"], run["session_id"], run["agent_name"],
+                    run["input_tokens"], run["output_tokens"], run["cache_read_tokens"],
+                    run["cache_creation_tokens"], run["total_tokens"], run["model"],
+                    run["api_equivalent_cost_usd"], run["pricing_unknowns"],
+                    run["source_path"], parsed_at, bead_id, phase,
+                ),
+            )
+        else:
+            cursor = conn.execute(
+                """INSERT INTO agent_runs (
+                    timestamp, session_id, agent_name, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, total_tokens, model,
+                    api_equivalent_cost_usd, pricing_unknowns, source_path, parsed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run["timestamp"], run["session_id"], run["agent_name"],
+                    run["input_tokens"], run["output_tokens"], run["cache_read_tokens"],
+                    run["cache_creation_tokens"], run["total_tokens"], run["model"],
+                    run["api_equivalent_cost_usd"], run["pricing_unknowns"],
+                    run["source_path"], parsed_at,
+                ),
+            )
         run_id = int(cursor.lastrowid)
 
     conn.execute("DELETE FROM agent_run_usage WHERE run_id = ?", (run_id,))
@@ -381,14 +475,25 @@ def upsert_agent_run(conn: sqlite3.Connection, run: dict[str, object], parsed_at
 def write_session_runs(conn: sqlite3.Connection, session_runs: dict[str, list[dict[str, object]]]) -> int:
     parsed_at = utc_now_iso()
     stored = 0
+    has_bead_cols = _has_bead_columns(conn)
 
     for session_id, runs in session_runs.items():
+        bead_id, phase, warning = _resolve_session_attribution(session_id)
         try:
             conn.execute("BEGIN")
             # Hook rows are inserted as each Task ends; claim them in the order the runs ended,
             # not in transcript path order (agent-<hex> names sort randomly).
             for run in sorted(runs, key=lambda r: str(r["timestamp"])):
-                upsert_agent_run(conn, run, parsed_at)
+                upsert_agent_run(
+                    conn,
+                    run,
+                    parsed_at,
+                    bead_id=bead_id,
+                    phase=phase,
+                    has_bead_cols=has_bead_cols,
+                )
+            if warning and resolve_bead is not None:
+                resolve_bead.record_warning(conn, warning, session_id, parsed_at)
             conn.commit()
             stored += len(runs)
             logging.info("Stored %d parsed run(s) for session %s", len(runs), session_id)
@@ -421,6 +526,8 @@ def prepare_failed_insert_entry(entry: dict[str, object]) -> tuple[object, ...] 
         total_tokens = input_tokens + output_tokens
     model = as_str(entry.get("model"))
     parsed_at = as_str(entry.get("parsed_at")) or utc_now_iso()
+    bead_id = as_str(entry.get("bead_id")) or ""
+    phase = as_str(entry.get("phase")) or ""
 
     return (
         timestamp,
@@ -436,6 +543,8 @@ def prepare_failed_insert_entry(entry: dict[str, object]) -> tuple[object, ...] 
         total_tokens,
         model,
         parsed_at,
+        bead_id,
+        phase,
     )
 
 
@@ -452,6 +561,7 @@ def replay_failed_inserts(conn: sqlite3.Connection, failed_inserts_path: Path) -
     if not lines:
         return
 
+    has_bead_cols = _has_bead_columns(conn)
     inserted = 0
     try:
         conn.execute("BEGIN")
@@ -473,26 +583,50 @@ def replay_failed_inserts(conn: sqlite3.Connection, failed_inserts_path: Path) -
                 logging.warning("Skipping failed insert line %d: missing session/agent fields", idx)
                 continue
 
-            conn.execute(
-                """
-                INSERT INTO agent_runs (
-                    timestamp,
-                    session_id,
-                    agent_name,
-                    invocation_id,
-                    wall_clock_ms,
-                    result_length,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    cache_creation_tokens,
-                    total_tokens,
-                    model,
-                    parsed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                payload,
-            )
+            if has_bead_cols:
+                conn.execute(
+                    """
+                    INSERT INTO agent_runs (
+                        timestamp,
+                        session_id,
+                        agent_name,
+                        invocation_id,
+                        wall_clock_ms,
+                        result_length,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_creation_tokens,
+                        total_tokens,
+                        model,
+                        parsed_at,
+                        bead_id,
+                        phase
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    payload,
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO agent_runs (
+                        timestamp,
+                        session_id,
+                        agent_name,
+                        invocation_id,
+                        wall_clock_ms,
+                        result_length,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_creation_tokens,
+                        total_tokens,
+                        model,
+                        parsed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    payload[:13],
+                )
             inserted += 1
         conn.commit()
     except sqlite3.Error:

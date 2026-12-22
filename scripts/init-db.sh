@@ -2,7 +2,7 @@
 # Idempotent SQLite schema creation for interstat
 set -euo pipefail
 
-DB_DIR="${HOME}/.claude/interstat"
+DB_DIR="${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}"
 DB="${DB_DIR}/metrics.db"
 
 mkdir -p "$DB_DIR"
@@ -109,6 +109,14 @@ CREATE INDEX IF NOT EXISTS idx_tse_session ON tool_selection_events(session_id);
 CREATE INDEX IF NOT EXISTS idx_tse_category ON tool_selection_events(failure_category);
 CREATE INDEX IF NOT EXISTS idx_tse_tool ON tool_selection_events(tool_name);
 CREATE INDEX IF NOT EXISTS idx_tse_outcome ON tool_selection_events(outcome);
+
+CREATE TABLE IF NOT EXISTS bead_resolution_warnings (
+    reason TEXT PRIMARY KEY,
+    count INTEGER NOT NULL DEFAULT 0,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    last_session_id TEXT NOT NULL DEFAULT ''
+);
 SQL
 
 # Schema v5 migration: local_routing_shadow table for cascade cost logging

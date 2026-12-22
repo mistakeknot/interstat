@@ -4,97 +4,173 @@
 set -uo pipefail
 trap 'exit 0' ERR
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_SCRIPT_SRC="${BASH_SOURCE[0]}"
+case "$_SCRIPT_SRC" in
+    /*) SCRIPT_DIR="${_SCRIPT_SRC%/*}" ;;
+    *)  SCRIPT_DIR="$(cd "${_SCRIPT_SRC%/*}" && pwd)" ;;
+esac
 INIT_DB_SCRIPT="${SCRIPT_DIR}/../scripts/init-db.sh"
-DATA_DIR="${HOME}/.claude/interstat"
+DATA_DIR="${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}"
 DB_PATH="${DATA_DIR}/metrics.db"
+TMP_DIR="${INTERSTAT_TMP_DIR:-/tmp}"
 
-INPUT=$(cat)
+# shellcheck source=lib-bead-resolve.sh
+source "${SCRIPT_DIR}/lib-bead-resolve.sh"
 
-session_id="$(printf '%s' "$INPUT" | jq -r '(.session_id // "")' 2>/dev/null || printf '')"
-tool_name="$(printf '%s' "$INPUT" | jq -r '(.tool_name // "")' 2>/dev/null || printf '')"
-tool_input_raw="$(printf '%s' "$INPUT" | jq -c '(.tool_input // {})' 2>/dev/null || printf '{}')"
-error_msg="$(printf '%s' "$INPUT" | jq -r '(.error // .tool_output // "")' 2>/dev/null || printf '')"
+INPUT=""
+IFS= read -r -d '' INPUT || true
+
+session_id=""
+tool_name=""
+hook_cwd=""
+tool_input_summary="{}"
+error_message=""
+outcome="failure"
+
+_jq_vars="$(printf '%s' "$INPUT" | jq -r '
+  if type != "object" then empty else
+    (.session_id // "" | tostring) as $sid |
+    (.tool_name // "" | tostring) as $tname |
+    (.cwd // "" | tostring) as $cwd |
+    ((.tool_input // {}) | tojson | .[0:200]) as $tin |
+    (.hook_event_name // "" | tostring) as $ev |
+    ((
+      if .error != null and .error != "" then
+        (if (.error | type == "string") then .error else (.error | tojson) end)
+      elif .tool_error != null and .tool_error != "" then
+        (if (.tool_error | type == "string") then .tool_error else (.tool_error | tojson) end)
+      elif (.tool_response | type == "object") and (.tool_response.error != null and .tool_response.error != "") then
+        (if (.tool_response.error | type == "string") then .tool_response.error else (.tool_response.error | tojson) end)
+      elif (.tool_response | type == "object") and (.tool_response.stderr | type == "string") and (.tool_response.stderr | length > 0) then
+        .tool_response.stderr
+      elif .tool_output != null and .tool_output != "" then
+        (if (.tool_output | type == "string") then .tool_output else (.tool_output | tojson) end)
+      elif .is_interrupt == true then "interrupted"
+      else ""
+      end
+    ) | .[0:500]) as $errmsg |
+    (
+      if ($ev == "" or $ev == "PostToolUseFailure" or ($errmsg | length > 0) or .is_interrupt == true)
+      then "failure"
+      else "unknown"
+      end
+    ) as $outcome |
+    "session_id=" + ($sid | @sh),
+    "tool_name=" + ($tname | @sh),
+    "hook_cwd=" + ($cwd | @sh),
+    "tool_input_summary=" + ($tin | @sh),
+    "error_message=" + ($errmsg | @sh),
+    "outcome=" + ($outcome | @sh)
+  end
+' 2>/dev/null || true)"
+
+[ -n "$_jq_vars" ] && eval "$_jq_vars"
 
 [ -z "$session_id" ] && exit 0
 [ -z "$tool_name" ] && exit 0
 
-tool_input_summary="$(printf '%.200s' "$tool_input_raw")"
-error_message="$(printf '%.500s' "$error_msg")"
-timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+TZ=UTC printf -v timestamp '%(%Y-%m-%dT%H:%M:%SZ)T' -1
 
 # Session sequence counter
-seq_file="/tmp/interstat-seq-${session_id}"
-prev_tool_file="/tmp/interstat-prev-tool-${session_id}"
+safe_sid="${session_id//[^a-zA-Z0-9._-]/_}"
+seq_file="${TMP_DIR}/interstat-seq-${safe_sid}"
+prev_tool_file="${TMP_DIR}/interstat-prev-tool-${safe_sid}"
 
 seq=1
 if [ -f "$seq_file" ]; then
-    prev_seq=$(cat "$seq_file" 2>/dev/null || echo "0")
+    prev_seq=""
+    IFS= read -r prev_seq < "$seq_file" 2>/dev/null || true
+    [[ "$prev_seq" =~ ^[0-9]+$ ]] || prev_seq="0"
     seq=$((prev_seq + 1))
 fi
-printf '%s' "$seq" > "$seq_file" 2>/dev/null || true
+printf '%s\n' "$seq" > "$seq_file" 2>/dev/null || true
 
 preceding_tool=""
 if [ -f "$prev_tool_file" ]; then
-    preceding_tool=$(cat "$prev_tool_file" 2>/dev/null || echo "")
+    IFS= read -r preceding_tool < "$prev_tool_file" 2>/dev/null || true
 fi
-printf '%s' "$tool_name" > "$prev_tool_file" 2>/dev/null || true
+printf '%s\n' "$tool_name" > "$prev_tool_file" 2>/dev/null || true
 
-# Preliminary failure classification from error message
+# Preliminary failure classification from error message (only on confirmed failure)
 failure_category="NULL"
 failure_signals="NULL"
-error_lower="$(printf '%s' "$error_message" | tr '[:upper:]' '[:lower:]')"
-
-if printf '%s' "$error_lower" | grep -qE '(unknown tool|not loaded|not found|not available|no such tool|tool_use_error)'; then
-    failure_category="'discovery'"
-    failure_signals="'{\"signal\":\"error_keyword_discovery\",\"pattern\":\"unknown/not_loaded\"}'"
-elif printf '%s' "$error_lower" | grep -qE '(missing parameter|invalid.*param|required.*param|missing.*required)'; then
-    failure_category="'sequencing'"
-    failure_signals="'{\"signal\":\"error_keyword_sequencing\",\"pattern\":\"missing/invalid_param\"}'"
+if [ "$outcome" = "failure" ] && [ -n "$error_message" ]; then
+    error_lower="${error_message,,}"
+    if [[ "$error_lower" =~ (unknown\ tool|not\ loaded|not\ found|not\ available|no\ such\ tool|tool_use_error) ]]; then
+        failure_category="'discovery'"
+        failure_signals="'{\"signal\":\"error_keyword_discovery\",\"pattern\":\"unknown/not_loaded\"}'"
+    elif [[ "$error_lower" =~ (missing\ parameter|invalid.*param|required.*param|missing.*required) ]]; then
+        failure_category="'sequencing'"
+        failure_signals="'{\"signal\":\"error_keyword_sequencing\",\"pattern\":\"missing/invalid_param\"}'"
+    fi
 fi
 
-# Bead context
-bead_id=""
-bead_context_file="/tmp/interstat-bead-${session_id}"
-if [ -n "$session_id" ] && [ -f "$bead_context_file" ]; then
-    bead_id=$(cat "$bead_context_file" 2>/dev/null || echo "")
-fi
-phase=""
-if [ -n "$bead_id" ]; then
-    phase_file="/tmp/interstat-phase-${bead_id}"
-    [ -f "$phase_file" ] && phase=$(cat "$phase_file" 2>/dev/null || echo "")
-fi
+# Resolve bead_id + phase via fast cached resolver (never blocks on bd)
+interstat_resolve_bead "$session_id" "$hook_cwd"
+bead_id="$INTERSTAT_RESOLVED_BEAD_ID"
+phase="$INTERSTAT_RESOLVED_PHASE"
+warning_reason="$INTERSTAT_RESOLVED_WARNING"
 
 # Ensure DB exists
-mkdir -p "$DATA_DIR" >/dev/null 2>&1 || true
+[ -d "$DATA_DIR" ] || mkdir -p "$DATA_DIR" >/dev/null 2>&1 || true
+_ran_init=0
 if [ ! -f "$DB_PATH" ]; then
+    _ran_init=1
     bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
 fi
 
-sqlite3 "$DB_PATH" "SELECT 1 FROM tool_selection_events LIMIT 0;" 2>/dev/null || {
-    bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
-}
+_sql_ts="${timestamp//\'/\'\'}"
+_sql_sid="${session_id//\'/\'\'}"
+_sql_tool="${tool_name//\'/\'\'}"
+_sql_input="${tool_input_summary//\'/\'\'}"
+_sql_outcome="${outcome//\'/\'\'}"
+_sql_bead="${bead_id//\'/\'\'}"
+_sql_phase="${phase//\'/\'\'}"
+if [ -n "$preceding_tool" ]; then
+    _sql_prev="'${preceding_tool//\'/\'\'}'"
+else
+    _sql_prev="NULL"
+fi
+if [ -n "$error_message" ]; then
+    _sql_err="'${error_message//\'/\'\'}'"
+else
+    _sql_err="NULL"
+fi
+_warn_sql=""
+interstat_warning_sql_var _warn_sql "$warning_reason" "$timestamp" "$session_id"
 
-sqlite3 "$DB_PATH" <<SQL >/dev/null 2>&1 || true
-PRAGMA busy_timeout=5000;
-INSERT INTO tool_selection_events (
+_event_sql="INSERT INTO tool_selection_events (
     timestamp, session_id, seq, tool_name, tool_input_summary,
     outcome, error_message, failure_category, failure_signals,
     preceding_tool, bead_id, phase
 ) VALUES (
-    '$(printf "%s" "$timestamp" | sed "s/'/''/g")',
-    '$(printf "%s" "$session_id" | sed "s/'/''/g")',
+    '${_sql_ts}',
+    '${_sql_sid}',
     ${seq},
-    '$(printf "%s" "$tool_name" | sed "s/'/''/g")',
-    '$(printf "%s" "$tool_input_summary" | sed "s/'/''/g")',
-    'failure',
-    '$(printf "%s" "$error_message" | sed "s/'/''/g")',
+    '${_sql_tool}',
+    '${_sql_input}',
+    '${_sql_outcome}',
+    ${_sql_err},
     ${failure_category},
     ${failure_signals},
-    $(if [ -n "$preceding_tool" ]; then printf "'%s'" "$(printf "%s" "$preceding_tool" | sed "s/'/''/g")"; else printf "NULL"; fi),
-    '$(printf "%s" "$bead_id" | sed "s/'/''/g")',
-    '$(printf "%s" "$phase" | sed "s/'/''/g")'
-);
-SQL
+    ${_sql_prev},
+    '${_sql_bead}',
+    '${_sql_phase}'
+);"
+
+# One transaction, so a failed warning upsert rolls the event back too. The retry
+# then stores the event alone: never twice, and never lost because of a warning.
+_insert_sql="PRAGMA busy_timeout=5000;
+BEGIN IMMEDIATE;
+${_event_sql}
+${_warn_sql}
+COMMIT;"
+
+if ! sqlite3 -bail "$DB_PATH" <<< "$_insert_sql" >/dev/null 2>&1; then
+    if [ "$_ran_init" -eq 0 ]; then
+        bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
+        sqlite3 -bail "$DB_PATH" <<< "PRAGMA busy_timeout=5000; ${_event_sql}" >/dev/null 2>&1 || true
+    fi
+fi
 
 exit 0

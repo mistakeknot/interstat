@@ -5,18 +5,48 @@ trap 'exit 0' ERR
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INIT_DB_SCRIPT="${SCRIPT_DIR}/../scripts/init-db.sh"
-DATA_DIR="${HOME}/.claude/interstat"
+DATA_DIR="${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}"
 DB_PATH="${DATA_DIR}/metrics.db"
 FAILED_INSERTS_PATH="${DATA_DIR}/failed_inserts.jsonl"
 
+# shellcheck source=lib-bead-resolve.sh
+source "${SCRIPT_DIR}/lib-bead-resolve.sh"
+
 INPUT=$(cat)
 
-session_id="$(printf '%s' "$INPUT" | jq -r '(.session_id // "")' 2>/dev/null || printf '')"
-subagent_type="$(printf '%s' "$INPUT" | jq -r '(.tool_input.subagent_type // "")' 2>/dev/null || printf '')"
-description="$(printf '%s' "$INPUT" | jq -r '(.tool_input.description // "")' 2>/dev/null || printf '')"
-agent_name="$(printf '%s' "$INPUT" | jq -r '(.tool_input.subagent_type // "unknown")' 2>/dev/null || printf 'unknown')"
-tool_output="$(printf '%s' "$INPUT" | jq -r '(.tool_output // "")' 2>/dev/null || printf '')"
-result_length="$(printf '%s' "$tool_output" | wc -c | tr -d '[:space:]')"
+session_id=""
+subagent_type=""
+description=""
+agent_name="unknown"
+hook_cwd=""
+tool_output=""
+
+_jq_vars="$(printf '%s' "$INPUT" | jq -r '
+  if type != "object" then empty else
+    (.session_id // "" | tostring) as $sid |
+    (.tool_input.subagent_type // "" | tostring) as $sat |
+    (.tool_input.description // "" | tostring) as $desc |
+    (.cwd // "" | tostring) as $cwd |
+    (
+      if has("tool_response") and .tool_response != null then
+        (if (.tool_response | type == "string") then .tool_response else (.tool_response | tojson) end)
+      elif has("tool_output") and .tool_output != null then
+        (if (.tool_output | type == "string") then .tool_output else (.tool_output | tojson) end)
+      else ""
+      end
+    ) as $out |
+    "session_id=" + ($sid | @sh),
+    "subagent_type=" + ($sat | @sh),
+    "description=" + ($desc | @sh),
+    "hook_cwd=" + ($cwd | @sh),
+    "tool_output=" + ($out | @sh)
+  end
+' 2>/dev/null || true)"
+
+[ -n "$_jq_vars" ] && eval "$_jq_vars"
+
+agent_name="${subagent_type:-unknown}"
+result_length="${#tool_output}"
 invocation_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || printf '')"
 timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
@@ -33,20 +63,11 @@ if [ -z "${result_length}" ]; then
   result_length=0
 fi
 
-# Capture bead context for cost baseline correlation
-# Try session-scoped file first (written by Clavain route/work skills),
-# fall back to env var for backward compat
-bead_id=""
-bead_context_file="/tmp/interstat-bead-${session_id}"
-if [[ -n "$session_id" && -f "$bead_context_file" ]]; then
-    bead_id=$(cat "$bead_context_file" 2>/dev/null || echo "")
-fi
-[[ -z "$bead_id" ]] && bead_id="${CLAVAIN_BEAD_ID:-}"
-phase=""
-if [[ -n "$bead_id" ]]; then
-    phase_file="/tmp/interstat-phase-${bead_id}"
-    [[ -f "$phase_file" ]] && phase=$(cat "$phase_file" 2>/dev/null || echo "")
-fi
+# Resolve bead_id + phase via explicit override, env, or fast cached T3/Beads resolver
+interstat_resolve_bead "$session_id" "$hook_cwd"
+bead_id="$INTERSTAT_RESOLVED_BEAD_ID"
+phase="$INTERSTAT_RESOLVED_PHASE"
+warning_reason="$INTERSTAT_RESOLVED_WARNING"
 
 mkdir -p "$DATA_DIR" >/dev/null 2>&1 || true
 
@@ -77,22 +98,24 @@ if (( _need_init )); then
     bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
 fi
 
-_sql_timestamp="$(printf "%s" "$timestamp" | sed "s/'/''/g")"
-_sql_session_id="$(printf "%s" "$session_id" | sed "s/'/''/g")"
-_sql_agent_name="$(printf "%s" "$agent_name" | sed "s/'/''/g")"
+_sql_timestamp="${timestamp//\'/\'\'}"
+_sql_session_id="${session_id//\'/\'\'}"
+_sql_agent_name="${agent_name//\'/\'\'}"
 if [ -n "$subagent_type" ]; then
-  _sql_subagent_type="'$(printf "%s" "$subagent_type" | sed "s/'/''/g")'"
+  _sql_subagent_type="'${subagent_type//\'/\'\'}'"
 else
   _sql_subagent_type="NULL"
 fi
 if [ -n "$description" ]; then
-  _sql_description="'$(printf "%s" "$description" | sed "s/'/''/g")'"
+  _sql_description="'${description//\'/\'\'}'"
 else
   _sql_description="NULL"
 fi
-_sql_invocation_id="$(printf "%s" "$invocation_id" | sed "s/'/''/g")"
-_sql_bead_id="$(printf "%s" "$bead_id" | sed "s/'/''/g")"
-_sql_phase="$(printf "%s" "$phase" | sed "s/'/''/g")"
+_sql_invocation_id="${invocation_id//\'/\'\'}"
+_sql_bead_id="${bead_id//\'/\'\'}"
+_sql_phase="${phase//\'/\'\'}"
+_warn_sql=""
+interstat_warning_sql_var _warn_sql "$warning_reason" "$timestamp" "$session_id"
 
 insert_status=0
 insert_err=""
@@ -121,6 +144,7 @@ INSERT INTO agent_runs (
   '${_sql_bead_id}',
   '${_sql_phase}'
 );
+${_warn_sql}
 SQL
 )" || insert_status=$?
 }
@@ -147,6 +171,8 @@ if [ "$insert_status" -ne 0 ] && [ -d "$DATA_DIR" ] \
       --arg description "$description" \
       --arg invocation_id "$invocation_id" \
       --argjson result_length "$result_length" \
+      --arg bead_id "$bead_id" \
+      --arg phase "$phase" \
       '{
         timestamp: $timestamp,
         session_id: $session_id,
@@ -154,7 +180,9 @@ if [ "$insert_status" -ne 0 ] && [ -d "$DATA_DIR" ] \
         subagent_type: $subagent_type,
         description: $description,
         invocation_id: $invocation_id,
-        result_length: $result_length
+        result_length: $result_length,
+        bead_id: $bead_id,
+        phase: $phase
       }' >> "$FAILED_INSERTS_PATH"
   } 2>&1)"; then
     _ins_msg="${insert_err//$'\n'/; }"
@@ -181,7 +209,7 @@ if [[ -n "$_is_interband_lib" && -n "$session_id" ]]; then
 
   # Query total tokens for this session (.timeout is silent, unlike PRAGMA busy_timeout)
   _is_total=$(sqlite3 "$DB_PATH" ".timeout 5000" \
-    "SELECT COALESCE(SUM(result_length / 4), 0) FROM agent_runs WHERE session_id='$(printf "%s" "$session_id" | sed "s/'/''/g")';" \
+    "SELECT COALESCE(SUM(result_length / 4), 0) FROM agent_runs WHERE session_id='${session_id//\'/\'\'}';" \
     2>/dev/null || echo "0")
 
   # Guard against non-numeric values
@@ -203,7 +231,7 @@ if [[ -n "$_is_interband_lib" && -n "$session_id" ]]; then
 
     # Only emit at threshold crossings (tier changes), not every event above 50%
     if [[ -n "$_is_tier" ]]; then
-      _is_tier_file="/tmp/interstat-budget-tier-${session_id}"
+      _is_tier_file="${INTERSTAT_TMP_DIR:-/tmp}/interstat-budget-tier-${session_id}"
       _is_last_tier=$(cat "$_is_tier_file" 2>/dev/null || echo "")
       if [[ "$_is_tier" != "$_is_last_tier" ]]; then
         printf '%s' "$_is_tier" > "$_is_tier_file" 2>/dev/null || true
