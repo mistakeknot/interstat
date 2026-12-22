@@ -98,6 +98,8 @@ TMP_DIR="${INTERSTAT_TMP_DIR:-/tmp}"
 
 # shellcheck source=lib-bead-resolve.sh
 source "${SCRIPT_DIR}/lib-bead-resolve.sh"
+# shellcheck source=lib-hook-io.sh
+source "${SCRIPT_DIR}/lib-hook-io.sh"
 
 INPUT=$(cat)
 
@@ -309,8 +311,7 @@ ${_warn_sql}" "$_step_ms"; then
     fi
 fi
 
-if [ "$_stored" -eq 0 ] && [ -d "$DATA_DIR" ] \
-   && { [ -w "$DATA_DIR" ] || { [ -f "$FAILED_INSERTS_PATH" ] && [ -w "$FAILED_INSERTS_PATH" ]; }; }; then
+if [ "$_stored" -eq 0 ]; then
     _fb_err=""
     _fb_rec="$(jq -cn \
       --arg timestamp "$timestamp" \
@@ -333,25 +334,13 @@ if [ "$_stored" -eq 0 ] && [ -d "$DATA_DIR" ] \
         bead_id: $bead_id,
         phase: $phase
       }' 2>/dev/null || true)"
-    if [ -n "$_fb_rec" ]; then
-        if ! _fb_err="$({
-            exec 8>>"$FAILED_INSERTS_PATH" || exit 1
-            if command -v flock >/dev/null 2>&1; then
-                flock -w 0.3 8 2>/dev/null || true
-            fi
-            _wrc=0
-            printf '%s\n' "$_fb_rec" >&8 || _wrc=$?
-            if command -v flock >/dev/null 2>&1; then
-                flock -u 8 2>/dev/null || true
-            fi
-            exec 8>&- 2>/dev/null || true
-            exit "$_wrc"
-        } 2>&1)"; then
-            _ins_msg="${_db_err//$'\n'/; }"
-            _fb_msg="${_fb_err//$'\n'/; }"
-            printf 'interstat: post-task insert failed (%s) and fallback append to %s failed (%s)\n' \
-              "${_ins_msg:-exit $_db_rc}" "$FAILED_INSERTS_PATH" "${_fb_msg:-write error}" >&2
-        fi
+    _fb_rc=0
+    _fb_err="$(interstat_queue_append "$FAILED_INSERTS_PATH" "$_fb_rec" 2>&1)" || _fb_rc=$?
+    if [ "$_fb_rc" -eq 1 ]; then
+        _ins_msg="${_db_err//$'\n'/; }"
+        _fb_msg="${_fb_err//$'\n'/; }"
+        printf 'interstat: post-task insert failed (%s) and fallback append to %s failed (%s)\n' \
+          "${_ins_msg:-exit $_db_rc}" "$FAILED_INSERTS_PATH" "${_fb_msg:-write error}" >&2
     fi
 fi
 

@@ -23,6 +23,8 @@ from claude_usage import iter_requests
 from cost import calc_cost, get_pricing
 
 RECENT_WINDOW_SECONDS = 5 * 60
+# Hooks run just before or after the model requests that a transcript records.
+EVIDENCE_SLACK = dt.timedelta(minutes=5)
 # Optional test override; when None, replay path is derived from the selected DB directory.
 FAILED_INSERTS_PATH: Path | None = None
 
@@ -56,6 +58,16 @@ def failed_tool_events_path(db_path: Path) -> Path:
 
 def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_time(value: object) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
 def as_int(value: object) -> int:
@@ -169,6 +181,7 @@ def parse_jsonl(path: Path, session_hint: str | None, agent_name: str) -> dict[s
     cache_creation_tokens = 0
     api_equivalent_cost_usd: float | None = 0.0
     timestamp: str | None = None
+    started_at: str | None = None
     output_by_model: dict[str, int] = {}
     pricing_unknowns: set[str] = set()
     buckets: dict[tuple[str, str], dict[str, object]] = {}
@@ -179,6 +192,7 @@ def parse_jsonl(path: Path, session_hint: str | None, agent_name: str) -> dict[s
         if session_id is None:
             session_id = as_str(record.get("session_id"))
         timestamp = as_str(record.get("timestamp")) or timestamp
+        started_at = started_at or timestamp
         model_candidate = str(record["model"])
         turn_input = int(record["input_tokens"])
         turn_output = int(record["output_tokens"])
@@ -246,6 +260,7 @@ def parse_jsonl(path: Path, session_hint: str | None, agent_name: str) -> dict[s
 
     return {
         "timestamp": timestamp,
+        "started_at": started_at or timestamp,
         "session_id": session_id,
         "agent_name": agent_name,
         "input_tokens": input_tokens,
@@ -323,46 +338,57 @@ def _has_bead_columns(conn: sqlite3.Connection) -> bool:
     return _table_has_bead_columns(conn, "agent_runs")
 
 
-def _contemporaneous_session_attribution(
-    conn: sqlite3.Connection,
-    session_id: str,
-    has_bead_cols: bool,
-    has_tse_bead_cols: bool,
-) -> tuple[str, str]:
-    """Derive (bead_id, phase) solely from contemporaneous rows already stored for session_id.
+Evidence = tuple[dt.datetime, str, str]  # when, bead_id, phase
 
-    Never reads current environment overrides or live Beads claims: historical
-    sessions without contemporaneous attribution evidence keep bead_id and phase empty.
+
+def _session_evidence(conn: sqlite3.Connection, session_id: str) -> list[Evidence]:
+    """Work IDs that hooks recorded for a session, each with the time it was recorded.
+
+    Rows that only a transcript produced are left out: their work ID was derived from this
+    evidence, so counting it again would let one derivation justify the next.
     """
-    if not has_bead_cols:
-        return ("", "")
+    sources = []
+    if _has_bead_columns(conn):
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_runs)")}
+        from_hook = [f"{c} IS NOT NULL" for c in ("invocation_id", "subagent_type") if c in columns]
+        if from_hook:
+            sources.append(("agent_runs", f"({' OR '.join(from_hook)})"))
+    if _table_has_bead_columns(conn, "tool_selection_events"):
+        sources.append(("tool_selection_events", "1"))
 
-    observed: list[tuple[str, str]] = []
-    for row in conn.execute(
-        """SELECT bead_id, phase FROM agent_runs
-           WHERE session_id = ? AND COALESCE(TRIM(bead_id), '') != ''""",
-        (session_id,),
-    ).fetchall():
-        observed.append((str(row[0] or "").strip(), str(row[1] or "").strip()))
-
-    if has_tse_bead_cols:
-        for row in conn.execute(
-            """SELECT bead_id, phase FROM tool_selection_events
-               WHERE session_id = ? AND COALESCE(TRIM(bead_id), '') != ''""",
+    evidence: list[Evidence] = []
+    for table, condition in sources:
+        for timestamp, bead_id, phase in conn.execute(
+            f"""SELECT timestamp, bead_id, phase FROM {table}
+                WHERE session_id = ? AND COALESCE(TRIM(bead_id), '') != '' AND {condition}""",
             (session_id,),
-        ).fetchall():
-            observed.append((str(row[0] or "").strip(), str(row[1] or "").strip()))
+        ):
+            when = parse_time(timestamp)
+            if when is not None:
+                evidence.append((when, str(bead_id).strip(), str(phase or "").strip()))
+    return evidence
 
-    beads = {b for b, _ in observed if b}
-    if not beads:
+
+def _attribute_run(run: dict[str, object], evidence: list[Evidence]) -> tuple[str, str]:
+    """Return the (bead_id, phase) recorded while this run was active, or empty strings.
+
+    A run can span days when its session is resumed, and its tokens are stored under one work
+    ID. So every day with usage needs evidence, not just one of them. Current environment
+    overrides and live Beads claims are never used for past runs.
+    """
+    end = parse_time(run["timestamp"])
+    start = parse_time(run.get("started_at")) or end
+    if start is None or end is None:
+        return ("", "")
+    during = [e for e in evidence if start - EVIDENCE_SLACK <= e[0] <= end + EVIDENCE_SLACK]
+    beads = {bead_id for _, bead_id, _ in during}
+    days = {when.astimezone(dt.timezone.utc).date().isoformat() for when, _, _ in during}
+    if not beads or not {str(bucket["day"]) for bucket in run["usage_breakdown"]} <= days:
         return ("", "")
     if "ambiguous" in beads or len(beads) > 1:
         return ("ambiguous", "")
-
-    bead_id = next(iter(beads))
-    phases = {p for b, p in observed if b == bead_id and p}
-    phase = next(iter(phases)) if len(phases) == 1 else ""
-    return (bead_id, phase)
+    phases = {phase for _, _, phase in during if phase}
+    return (beads.pop(), phases.pop() if len(phases) == 1 else "")
 
 
 def upsert_agent_run(
@@ -542,17 +568,16 @@ def write_session_runs(conn: sqlite3.Connection, session_runs: dict[str, list[di
     parsed_at = utc_now_iso()
     stored = 0
     has_bead_cols = _has_bead_columns(conn)
-    has_tse_bead_cols = _table_has_bead_columns(conn, "tool_selection_events")
 
     for session_id, runs in session_runs.items():
-        bead_id, phase = _contemporaneous_session_attribution(
-            conn, session_id, has_bead_cols, has_tse_bead_cols
-        )
         try:
-            conn.execute("BEGIN")
+            # Lock before reading: another analyzer may be storing the same session.
+            conn.execute("BEGIN IMMEDIATE")
+            evidence = _session_evidence(conn, session_id) if has_bead_cols else []
             # Hook rows are inserted as each Task ends; claim them in the order the runs ended,
             # not in transcript path order (agent-<hex> names sort randomly).
             for run in sorted(runs, key=lambda r: str(r["timestamp"])):
+                bead_id, phase = _attribute_run(run, evidence)
                 upsert_agent_run(
                     conn,
                     run,
@@ -691,10 +716,12 @@ def prepare_tool_event_entry(entry: dict[str, object]) -> dict[str, object]:
 
 
 def _insert_row(conn: sqlite3.Connection, table: str, row: dict[str, object]) -> None:
-    conn.execute(
+    cursor = conn.execute(
         f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
         tuple(row.values()),
     )
+    if cursor.rowcount != 1:  # an IGNORE constraint or trigger dropped it without an error
+        raise QueueRecordError("the database ignored the row")
 
 
 @contextmanager
@@ -716,6 +743,35 @@ def _split_queue(data: bytes) -> list[bytes]:
     return lines
 
 
+def _spill_files(queue_path: Path) -> list[Path]:
+    """Single records that hooks wrote beside the queue because they could not lock it."""
+    prefix = queue_path.name + ".spill."
+    if not queue_path.parent.is_dir():
+        return []
+    return sorted(p for p in queue_path.parent.iterdir() if p.name.startswith(prefix))
+
+
+def _append_rejected(path: Path, blob: bytes) -> None:
+    """Append blob, except for what a run that was stopped before its commit already wrote."""
+    with path.open("a+b") as handle:
+        handle.seek(max(0, handle.seek(0, os.SEEK_END) - len(blob)))
+        tail = handle.read()
+        cut_line = tail[tail.rfind(b"\n") + 1 :]
+        line_starts = [0]
+        for line in io.BytesIO(blob).readlines():
+            line_starts.append(line_starts[-1] + len(line))
+        written = max(
+            (at + len(cut_line) for at in line_starts
+             if blob.startswith(cut_line, at) and tail.endswith(blob[: at + len(cut_line)])),
+            default=0,
+        )
+        if cut_line and not written:
+            handle.write(b"\n")
+        handle.write(blob[written:])
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def _replay_queue(
     conn: sqlite3.Connection,
     queue_path: Path,
@@ -724,19 +780,23 @@ def _replay_queue(
 ) -> None:
     """Store every record of a JSONL queue once, while hooks may still be appending.
 
-    Hooks append under a short lock on the queue, and append without it if they
-    cannot get it. So the queue is locked only to read it and to empty it, never
-    while the database is busy, and it is emptied only if nothing was added since
-    it was read. How far the queue was stored is committed together with the rows, so
-    a run that stops before emptying the queue does not store them twice.
+    Hooks append only while holding a lock on the queue. A hook that cannot get the lock
+    writes a file of its own, <queue>.spill.<id>, which is replayed here and then removed.
+    The queue is locked only to read it and to empty it, never while the database is busy,
+    and it is emptied only if nothing was added since it was read. How far a file was
+    stored is committed together with the rows, so a run that stops before emptying it does
+    not store them twice.
     Records that can never be stored are moved to <queue>.rejected, not dropped.
     """
-    if not queue_path.exists():
+    if not queue_path.is_file() and not _spill_files(queue_path):
         return
     lock_path = queue_path.with_name(queue_path.name + ".replay.lock")
     try:
         with _locked(lock_path, "ab", wait=False):
-            _replay_queue_locked(conn, queue_path, label, store)
+            if queue_path.is_file():
+                _replay_file(conn, queue_path, queue_path, label, store)
+            for spill in _spill_files(queue_path):
+                _replay_file(conn, spill, queue_path, label, store)
     except BlockingIOError:
         logging.info("Another process is replaying %s; leaving it alone", queue_path)
     except OSError as exc:
@@ -748,79 +808,150 @@ def _replay_queue(
             conn.rollback()
 
 
-def _replay_queue_locked(
+def _store_lines(
     conn: sqlite3.Connection,
+    lines: list[bytes],
+    label: str,
+    store: Callable[[dict[str, object]], bool],
+    known_bad: set[int],
+) -> tuple[int, int, list[bytes]] | None:
+    """Store lines in the open transaction and return (inserted, skipped, rejected lines).
+
+    Some constraints and triggers answer a bad record by rolling back the whole transaction.
+    Then add that line to known_bad and return None: the caller starts over without it.
+    """
+    inserted = skipped = 0
+    rejected: list[bytes] = []
+    for number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        if number not in known_bad:
+            conn.execute("SAVEPOINT queue_record")
+            try:
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    raise QueueRecordError("expected a JSON object")
+                if store(entry):
+                    inserted += 1
+                else:
+                    skipped += 1
+                conn.execute("RELEASE queue_record")
+                continue
+            except _BAD_RECORD_ERRORS as exc:
+                logging.warning("Rejecting %s queue record %d (%s)", label, number, type(exc).__name__)
+                if not conn.in_transaction:
+                    known_bad.add(number)
+                    return None
+                conn.execute("ROLLBACK TO queue_record")
+                conn.execute("RELEASE queue_record")
+        rejected.append(line if line.endswith(b"\n") else line + b"\n")
+    return inserted, skipped, rejected
+
+
+def _replay_file(
+    conn: sqlite3.Connection,
+    path: Path,
     queue_path: Path,
     label: str,
     store: Callable[[dict[str, object]], bool],
 ) -> None:
-    with _locked(queue_path, "rb") as handle:
+    """Replay the queue itself or one of its spill files."""
+    with _locked(path, "rb") as handle:
         data = handle.read()
     if not data:
         return
 
-    queue_key = str(queue_path.resolve())
-    inserted = skipped = 0
-    rejected: list[bytes] = []
+    key = str(path.resolve())
+    known_bad: set[int] = set()
+    result = None
+    while result is None:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS queue_replay_progress (
+                queue_path TEXT PRIMARY KEY,
+                consumed_bytes INTEGER NOT NULL,
+                consumed_sha256 TEXT NOT NULL
+            )"""
+        )
+        start = 0
+        progress = conn.execute(
+            "SELECT consumed_bytes, consumed_sha256 FROM queue_replay_progress WHERE queue_path = ?",
+            (key,),
+        ).fetchone()
+        if progress is not None and 0 < progress[0] <= len(data):
+            if hashlib.sha256(data[: progress[0]]).hexdigest() == progress[1]:
+                start = progress[0]
+        lines = _split_queue(data[start:])
+        result = _store_lines(conn, lines, label, store, known_bad)
 
-    conn.execute("BEGIN IMMEDIATE")
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS queue_replay_progress (
-            queue_path TEXT PRIMARY KEY,
-            consumed_bytes INTEGER NOT NULL,
-            consumed_sha256 TEXT NOT NULL
-        )"""
-    )
-    start = 0
-    progress = conn.execute(
-        "SELECT consumed_bytes, consumed_sha256 FROM queue_replay_progress WHERE queue_path = ?",
-        (queue_key,),
-    ).fetchone()
-    if progress is not None and 0 < progress[0] <= len(data):
-        if hashlib.sha256(data[: progress[0]]).hexdigest() == progress[1]:
-            start = progress[0]
-
-    lines = _split_queue(data[start:])
+    inserted, skipped, rejected = result
     consumed = start + sum(len(line) for line in lines)
-    for number, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
-        try:
-            entry = json.loads(line)
-            if not isinstance(entry, dict):
-                raise QueueRecordError("expected a JSON object")
-            if store(entry):
-                inserted += 1
-            else:
-                skipped += 1
-        except _BAD_RECORD_ERRORS as exc:
-            logging.warning("Rejecting %s queue record %d (%s)", label, number, type(exc).__name__)
-            rejected.append(line if line.endswith(b"\n") else line + b"\n")
-
     if rejected:
-        rejected_path = queue_path.with_name(queue_path.name + ".rejected")
-        with rejected_path.open("ab") as handle:
-            handle.write(b"".join(rejected))
-            handle.flush()
-            os.fsync(handle.fileno())
+        _append_rejected(queue_path.with_name(queue_path.name + ".rejected"), b"".join(rejected))
     conn.execute(
         "INSERT OR REPLACE INTO queue_replay_progress VALUES (?, ?, ?)",
-        (queue_key, consumed, hashlib.sha256(data[:consumed]).hexdigest()),
+        (key, consumed, hashlib.sha256(data[:consumed]).hexdigest()),
     )
     conn.commit()
 
-    with _locked(queue_path, "r+b") as handle:
-        emptied = os.fstat(handle.fileno()).st_size == consumed
-        if emptied:
+    with _locked(path, "r+b") as handle:
+        done = os.fstat(handle.fileno()).st_size == consumed
+        if done and path == queue_path:
             handle.truncate(0)
-    if emptied:
-        conn.execute("DELETE FROM queue_replay_progress WHERE queue_path = ?", (queue_key,))
+        elif done:
+            path.unlink()
+    if done:
+        conn.execute("DELETE FROM queue_replay_progress WHERE queue_path = ?", (key,))
         conn.commit()
 
     logging.info(
         "Replayed %d %s record(s) from %s (%d already stored, %d rejected)",
-        inserted, label, queue_path, skipped, len(rejected),
+        inserted, label, path, skipped, len(rejected),
     )
+
+
+# A task hook runs when its task ends, or when it starts if the task runs in the background.
+_HOOK_AFTER_RUN_DAYS = 10 / (24 * 60)
+_HOOK_BEFORE_RUN_DAYS = 1.0
+
+
+def _claim_transcript_row(conn: sqlite3.Connection, row: dict[str, object]) -> bool:
+    """Add a queued hook record to the row its transcript already created, if there is one.
+
+    A transcript normally claims the hook's row. When the transcript was stored first, a
+    second row would count one invocation twice.
+    """
+    if row["parsed_at"] is not None or not row["invocation_id"]:
+        return False
+    match = conn.execute(
+        """SELECT id, named FROM (
+               SELECT id, agent_name IN (:agent_name, :subagent_type) AS named,
+                      source_path LIKE '%/agent-' || agent_name || '.jsonl' AS unnamed,
+                      julianday(:timestamp) - julianday(timestamp) AS after
+               FROM agent_runs
+               WHERE session_id = :session_id AND source_path IS NOT NULL
+                 AND invocation_id IS NULL AND agent_name != 'main-session')
+           WHERE (named OR unnamed) AND after BETWEEN -:before AND :after_limit
+           ORDER BY named DESC, ABS(after), id LIMIT 1""",
+        {
+            "agent_name": row["agent_name"], "subagent_type": row["subagent_type"] or row["agent_name"],
+            "timestamp": row["timestamp"], "session_id": row["session_id"],
+            "before": _HOOK_BEFORE_RUN_DAYS, "after_limit": _HOOK_AFTER_RUN_DAYS,
+        },
+    ).fetchone()
+    if match is None:
+        return False
+    changes = {k: row[k] for k in ("invocation_id", "subagent_type", "description", "wall_clock_ms", "result_length")
+               if row[k] is not None}
+    if not match[1]:
+        changes["agent_name"] = row["agent_name"]
+    if row["bead_id"]:  # recorded for this very run; the row's own value was only derived
+        changes.update(bead_id=row["bead_id"], phase=row["phase"])
+    conn.execute(
+        f"UPDATE agent_runs SET {', '.join(f'{k} = ?' for k in changes)} WHERE id = ?",
+        (*changes.values(), match[0]),
+    )
+    return True
 
 
 def replay_failed_inserts(conn: sqlite3.Connection, failed_inserts_path: Path) -> None:
@@ -828,11 +959,15 @@ def replay_failed_inserts(conn: sqlite3.Connection, failed_inserts_path: Path) -
 
     def store(entry: dict[str, object]) -> bool:
         row = prepare_failed_insert_entry(entry)
+        missing = [k for k in FAILED_INSERT_COLUMNS if k not in columns and row[k] not in (None, "")]
+        if missing:  # keep the queue until init-db.sh has added them
+            raise sqlite3.OperationalError(f"agent_runs has no column {', '.join(missing)}")
         if row["invocation_id"] and conn.execute(
             "SELECT 1 FROM agent_runs WHERE invocation_id = ? LIMIT 1", (row["invocation_id"],)
         ).fetchone():
             return False
-        # Databases from before these columns existed still take the rest of the row.
+        if columns.issuperset(FAILED_INSERT_COLUMNS) and _claim_transcript_row(conn, row):
+            return True
         _insert_row(conn, "agent_runs", {k: row[k] for k in FAILED_INSERT_COLUMNS if k in columns})
         return True
 
@@ -841,8 +976,9 @@ def replay_failed_inserts(conn: sqlite3.Connection, failed_inserts_path: Path) -
 
 def replay_failed_tool_events(conn: sqlite3.Connection, queue_path: Path) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(tool_selection_events)")}
-    if queue_path.exists() and not columns.issuperset(TOOL_EVENT_COLUMNS):
-        logging.warning("tool_selection_events is missing or outdated; keeping %s", queue_path)
+    if not columns.issuperset(TOOL_EVENT_COLUMNS):
+        if queue_path.exists() or _spill_files(queue_path):
+            logging.warning("tool_selection_events is missing or outdated; keeping %s", queue_path)
         return
 
     def store(entry: dict[str, object]) -> bool:
@@ -872,9 +1008,9 @@ def print_dry_run(
                 f"source={run['source_path']}"
             )
 
-    if failed_inserts_path.exists():
+    if failed_inserts_path.exists() or _spill_files(failed_inserts_path):
         print(f"[dry-run] would replay failed inserts from {failed_inserts_path}")
-    if tool_events_path.exists():
+    if tool_events_path.exists() or _spill_files(tool_events_path):
         print(f"[dry-run] would replay failed tool events from {tool_events_path}")
 
 

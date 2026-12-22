@@ -151,18 +151,15 @@ PY
 }
 
 @test "hook emits stderr diagnostic when DB insert and fallback JSONL both fail in writable dir" {
-  mkdir -p "$HOME/.claude/interstat/failed_inserts.jsonl"
+  mkdir -p "$HOME/.claude/interstat"
   printf 'not a valid sqlite database' > "$TEST_DB"
 
-  out_file="$TEST_TMP_DIR/stdout.txt"
-  err_file="$TEST_TMP_DIR/stderr.txt"
-  run bash -c 'bash "$1" >"$2" 2>"$3" <<< "$4"' _ \
-    "$HOOK_SCRIPT" "$out_file" "$err_file" \
+  # A file size limit of 0 fails every write, as a full disk does.
+  run bash -c 'trap "" XFSZ; ulimit -f 0; printf %s "$2" | bash "$1" 2>&1 >/dev/null | cat' _ \
+    "$HOOK_SCRIPT" \
     '{"session_id":"test-f4-corrupt","tool_name":"Task","tool_input":{"subagent_type":"fd-safety"},"tool_output":"x"}'
   [ "$status" -eq 0 ]
-  [ ! -s "$out_file" ]
-  [ -s "$err_file" ]
-  grep -qi "failed_inserts.jsonl" "$err_file"
+  [[ "$output" == *"failed_inserts.jsonl failed"* ]]
 }
 
 @test "hook stays silent exit 0 when DB directory is read-only" {

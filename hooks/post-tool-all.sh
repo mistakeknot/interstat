@@ -102,6 +102,8 @@ TMP_DIR="${INTERSTAT_TMP_DIR:-/tmp}"
 
 # shellcheck source=lib-bead-resolve.sh
 source "${SCRIPT_DIR}/lib-bead-resolve.sh"
+# shellcheck source=lib-hook-io.sh
+source "${SCRIPT_DIR}/lib-hook-io.sh"
 
 INPUT=""
 IFS= read -r -d '' INPUT || true
@@ -190,78 +192,7 @@ TZ=UTC printf -v timestamp '%(%Y-%m-%dT%H:%M:%SZ)T' -1
 session_key=""
 _interstat_session_key session_key "$session_id"
 mkdir -p "$TMP_DIR" >/dev/null 2>&1 || true
-_seq_state_file="${TMP_DIR}/interstat-seq-${session_key}.state"
-_seq_lock_file="${TMP_DIR}/interstat-seq-${session_key}.lock"
-_clean_tool="${tool_name//$'\r'/ }"
-_clean_tool="${_clean_tool//$'\n'/ }"
-
-seq=0
-preceding_tool=""
-_seq_alloc_ok=0
-
-if command -v flock >/dev/null 2>&1; then
-    if exec 9>"$_seq_lock_file" 2>/dev/null; then
-        if flock -w 1 9 2>/dev/null; then
-            _prev_seq="0"
-            if [ -f "$_seq_state_file" ]; then
-                {
-                    IFS= read -r _prev_seq || _prev_seq="0"
-                    IFS= read -r preceding_tool || preceding_tool=""
-                } < "$_seq_state_file" 2>/dev/null || true
-            fi
-            [[ "$_prev_seq" =~ ^[0-9]+$ ]] || _prev_seq="0"
-            seq=$((_prev_seq + 1))
-            _seq_tmp="${_seq_state_file}.tmp.$$"
-            if printf '%s\n%s\n' "$seq" "$_clean_tool" > "$_seq_tmp" 2>/dev/null \
-               && mv -f "$_seq_tmp" "$_seq_state_file" 2>/dev/null; then
-                _seq_alloc_ok=1
-            else
-                rm -f "$_seq_tmp" 2>/dev/null || true
-            fi
-            flock -u 9 2>/dev/null || true
-        fi
-        exec 9>&- 2>/dev/null || true
-    fi
-else
-    _seq_lock_dir="${_seq_lock_file}.d"
-    _spin=0
-    while ! mkdir "$_seq_lock_dir" 2>/dev/null; do
-        _spin=$((_spin + 1))
-        if (( _spin >= 50 )); then
-            break
-        fi
-        sleep 0.02 2>/dev/null || true
-    done
-    if [ -d "$_seq_lock_dir" ] && (( _spin < 50 )); then
-        _prev_seq="0"
-        if [ -f "$_seq_state_file" ]; then
-            {
-                IFS= read -r _prev_seq || _prev_seq="0"
-                IFS= read -r preceding_tool || preceding_tool=""
-            } < "$_seq_state_file" 2>/dev/null || true
-        fi
-        [[ "$_prev_seq" =~ ^[0-9]+$ ]] || _prev_seq="0"
-        seq=$((_prev_seq + 1))
-        _seq_tmp="${_seq_state_file}.tmp.$$"
-        if printf '%s\n%s\n' "$seq" "$_clean_tool" > "$_seq_tmp" 2>/dev/null \
-           && mv -f "$_seq_tmp" "$_seq_state_file" 2>/dev/null; then
-            _seq_alloc_ok=1
-        else
-            rm -f "$_seq_tmp" 2>/dev/null || true
-        fi
-        rmdir "$_seq_lock_dir" 2>/dev/null || true
-    fi
-fi
-
-retry_of_seq="NULL"
-if [ "$_seq_alloc_ok" -eq 1 ]; then
-    if (( seq > 1 )) && [ "$_clean_tool" = "$preceding_tool" ]; then
-        retry_of_seq=$((seq - 1))
-    fi
-else
-    seq=0
-    preceding_tool=""
-fi
+interstat_alloc_seq "${TMP_DIR}/interstat-seq-${session_key}" "$tool_name"
 
 # Resolve bead_id + phase via fast cached resolver (never blocks on bd)
 interstat_resolve_bead "$session_id" "$hook_cwd"
@@ -334,13 +265,7 @@ SQL
 }
 
 _queue_event() {
-    if [ ! -d "$DATA_DIR" ]; then
-        return 0
-    fi
-    if ! { [ -w "$DATA_DIR" ] || { [ -f "$FAILED_TOOL_EVENTS_PATH" ] && [ -w "$FAILED_TOOL_EVENTS_PATH" ]; }; }; then
-        return 0
-    fi
-    local _ev_id _rec _retry_json
+    local _ev_id _rec _retry_json _q_err _q_rc
     _ev_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || printf '%s-%s-%s' "$timestamp" "$$" "$RANDOM")"
     if [ "$retry_of_seq" = "NULL" ]; then
         _retry_json="null"
@@ -378,18 +303,11 @@ _queue_event() {
             bead_id: $bead_id,
             phase: $phase
         }' 2>/dev/null || true)"
-    if [ -z "$_rec" ]; then
-        return 0
-    fi
-    if exec 8>>"$FAILED_TOOL_EVENTS_PATH" 2>/dev/null; then
-        if command -v flock >/dev/null 2>&1; then
-            flock -w 0.3 8 2>/dev/null || true
-        fi
-        printf '%s\n' "$_rec" >&8 2>/dev/null || true
-        if command -v flock >/dev/null 2>&1; then
-            flock -u 8 2>/dev/null || true
-        fi
-        exec 8>&- 2>/dev/null || true
+    _q_rc=0
+    _q_err="$(interstat_queue_append "$FAILED_TOOL_EVENTS_PATH" "$_rec" 2>&1)" || _q_rc=$?
+    if [ "$_q_rc" -eq 1 ]; then
+        printf 'interstat: post-tool-all insert failed (%s) and fallback append to %s failed (%s)\n' \
+            "${_db_err//$'\n'/; }" "$FAILED_TOOL_EVENTS_PATH" "${_q_err//$'\n'/; }" >&2
     fi
 }
 
