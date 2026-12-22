@@ -61,50 +61,115 @@ def test_session_cost_scopes_costs_to_the_auto_detected_session(tmp_path, failed
     assert "claude-haiku-4-5" not in {m["model"] for m in out["by_model"]}
 
 
-def test_hook_rows_are_claimed_in_run_order_not_path_order(tmp_path, failed_inserts):
+def test_hook_rows_match_by_exact_tool_use_id_not_path_or_run_order(tmp_path, failed_inserts):
     root = tmp_path / "projects"
     write_jsonl(root / "-p" / "S9.jsonl", [assistant("S9", "m1", "2026-09-01T09:00:00.000Z", "claude-opus-5", "msg_m", usage(1, 1))])
-    # agent-zzz ran FIRST (10:00) but sorts LAST by path; agent-aaa ran second (12:00)
     write_jsonl(root / "-p" / "S9" / "subagents" / "agent-zzz.jsonl", [assistant("S9", "z1", "2026-09-01T10:00:00.000Z", "claude-sonnet-5", "msg_z", usage(100, 200))])
     write_jsonl(root / "-p" / "S9" / "subagents" / "agent-aaa.jsonl", [assistant("S9", "a1", "2026-09-01T12:00:00.000Z", "claude-sonnet-5", "msg_a", usage(300, 400))])
-    for name in ("zzz", "aaa"):
-        (root / "-p" / "S9" / "subagents" / f"agent-{name}.meta.json").write_text(json.dumps({"agentType": "general-purpose"}))
-    db = tmp_path / "metrics.db"
+    (root / "-p" / "S9" / "subagents" / "agent-zzz.meta.json").write_text(json.dumps({"agentType": "general-purpose", "toolUseId": "toolu_z"}))
+    (root / "-p" / "S9" / "subagents" / "agent-aaa.meta.json").write_text(json.dumps({"agentType": "general-purpose", "toolUseId": "toolu_a"}))
+
+    # Exact-ID version: tool_use_id matches even when inserted in opposite order to completion time.
+    db = tmp_path / "exact.db"
     conn = analyze.connect_db(db)
-    for ts, desc in (("2026-09-01T10:00:30.000Z", "first"), ("2026-09-01T12:00:30.000Z", "second")):
-        conn.execute("INSERT INTO agent_runs (timestamp, session_id, agent_name, subagent_type, description) VALUES (?, 'S9', 'general-purpose', 'general-purpose', ?)", (ts, desc))
+    for ts, desc, tuid, inv in (
+        ("2026-09-01T12:00:30.000Z", "second", "toolu_a", "inv-a"),
+        ("2026-09-01T10:00:30.000Z", "first", "toolu_z", "inv-z"),
+    ):
+        conn.execute(
+            "INSERT INTO agent_invocations (invocation_id, session_id, tool_use_id, hook_timestamp, agent_name, subagent_type, description) "
+            "VALUES (?, 'S9', ?, ?, 'general-purpose', 'general-purpose', ?)",
+            (inv, tuid, ts, desc),
+        )
+        conn.execute(
+            "INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, description, tool_use_id, hook_timestamp, match_status, is_legacy) "
+            "VALUES (?, 'S9', 'general-purpose', ?, 'general-purpose', ?, ?, ?, 'unmatched_hook', 0)",
+            (ts, inv, desc, tuid, ts),
+        )
     conn.commit()
     conn.close()
     assert analyze.main(["--db", str(db), "--conversations-dir", str(root), "--force"]) == 0
     conn = sqlite3.connect(str(db))
-    rows = conn.execute("SELECT description, source_path, input_tokens FROM agent_runs WHERE subagent_type = 'general-purpose' ORDER BY id").fetchall()
-    assert rows[0][0] == "first" and rows[0][1].endswith("agent-zzz.jsonl") and rows[0][2] == 100
-    assert rows[1][0] == "second" and rows[1][1].endswith("agent-aaa.jsonl") and rows[1][2] == 300
+    rows = conn.execute(
+        "SELECT description, source_path, input_tokens, match_status FROM agent_runs "
+        "WHERE subagent_type = 'general-purpose' ORDER BY input_tokens"
+    ).fetchall()
+    conn.close()
+    assert rows[0][0] == "first" and rows[0][1].endswith("agent-zzz.jsonl") and rows[0][2] == 100 and rows[0][3] == "matched"
+    assert rows[1][0] == "second" and rows[1][1].endswith("agent-aaa.jsonl") and rows[1][2] == 300 and rows[1][3] == "matched"
+
+    # No-ID version: without tool_use_id or agent_id, hook rows stay unmatched and separate from transcripts.
+    db_noid = tmp_path / "noid.db"
+    conn = analyze.connect_db(db_noid)
+    for ts, desc, inv in (("2026-09-01T10:00:30.000Z", "first", "inv-n1"), ("2026-09-01T12:00:30.000Z", "second", "inv-n2")):
+        conn.execute(
+            "INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, description, hook_timestamp, match_status, is_legacy) "
+            "VALUES (?, 'S9', 'general-purpose', ?, 'general-purpose', ?, ?, 'unmatched_hook', 0)",
+            (ts, inv, desc, ts),
+        )
+    conn.commit()
+    conn.close()
+    assert analyze.main(["--db", str(db_noid), "--conversations-dir", str(root), "--force"]) == 0
+    conn = sqlite3.connect(str(db_noid))
+    unmatched = conn.execute("SELECT COUNT(*) FROM agent_runs WHERE match_status = 'unmatched_hook' AND total_tokens IS NULL").fetchone()[0]
+    transcripts = conn.execute("SELECT COUNT(*) FROM agent_runs WHERE source_path IS NOT NULL").fetchone()[0]
+    conn.close()
+    assert unmatched == 2 and transcripts == 3
 
 
-def test_subagent_without_meta_still_claims_an_unparsed_hook_row(tmp_path, failed_inserts):
+def test_subagent_without_meta_matches_only_by_exact_agent_id(tmp_path, failed_inserts):
     root = tmp_path / "projects"
     write_jsonl(root / "-p" / "S8.jsonl", [assistant("S8", "m1", "2026-09-01T09:00:00.000Z", "claude-opus-5", "msg_m", usage(1, 1))])
     write_jsonl(root / "-p" / "S8" / "subagents" / "agent-xyz.jsonl", [assistant("S8", "x1", "2026-09-01T10:00:00.000Z", "claude-sonnet-5", "msg_x", usage(50, 60))])
-    db = tmp_path / "metrics.db"
+
+    # Exact-ID version: hook carries agent_id='xyz' (from tool_response.agentId), merging even without .meta.json.
+    db = tmp_path / "exact.db"
     conn = analyze.connect_db(db)
-    conn.execute("INSERT INTO agent_runs (timestamp, session_id, agent_name, subagent_type, description, bead_id) VALUES "
-                 "('2026-09-01T10:00:30.000Z', 'S8', 'Explore', 'Explore', 'look around', 'Sylveste-x')")
+    conn.execute(
+        "INSERT INTO agent_invocations (invocation_id, session_id, agent_id, hook_timestamp, agent_name, subagent_type, description, bead_id) "
+        "VALUES ('inv-xyz', 'S8', 'xyz', '2026-09-01T10:00:30.000Z', 'Explore', 'Explore', 'look around', 'work-x')"
+    )
+    conn.execute(
+        "INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, description, bead_id, agent_id, hook_timestamp, hook_bead_id, match_status, is_legacy) "
+        "VALUES ('2026-09-01T10:00:30.000Z', 'S8', 'Explore', 'inv-xyz', 'Explore', 'look around', 'work-x', 'xyz', '2026-09-01T10:00:30.000Z', 'work-x', 'unmatched_hook', 0)"
+    )
     conn.commit()
     conn.close()
     assert analyze.main(["--db", str(db), "--conversations-dir", str(root), "--force"]) == 0
     conn = sqlite3.connect(str(db))
     assert conn.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0] == 2
-    row = conn.execute("SELECT agent_name, subagent_type, bead_id, source_path, input_tokens, parsed_at FROM agent_runs WHERE subagent_type = 'Explore'").fetchone()
-    assert row[0] == "Explore" and row[1] == "Explore" and row[2] == "Sylveste-x"
-    assert row[3].endswith("agent-xyz.jsonl") and row[4] == 50 and row[5] is not None
+    row = conn.execute(
+        "SELECT agent_name, subagent_type, bead_id, source_path, input_tokens, parsed_at, match_status "
+        "FROM agent_runs WHERE subagent_type = 'Explore'"
+    ).fetchone()
+    conn.close()
+    assert row[0] == "Explore" and row[1] == "Explore" and row[2] == "work-x"
+    assert row[3].endswith("agent-xyz.jsonl") and row[4] == 50 and row[5] is not None and row[6] == "matched"
+
+    # No-ID version: hook without agent_id or tool_use_id stays separate and unmatched.
+    db_noid = tmp_path / "noid.db"
+    conn = analyze.connect_db(db_noid)
+    conn.execute(
+        "INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, description, bead_id, hook_timestamp, hook_bead_id, match_status, is_legacy) "
+        "VALUES ('2026-09-01T10:00:30.000Z', 'S8', 'Explore', 'inv-noid', 'Explore', 'look around', 'work-x', '2026-09-01T10:00:30.000Z', 'work-x', 'unmatched_hook', 0)"
+    )
+    conn.commit()
+    conn.close()
+    assert analyze.main(["--db", str(db_noid), "--conversations-dir", str(root), "--force"]) == 0
+    conn = sqlite3.connect(str(db_noid))
+    assert conn.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0] == 3
+    hook_row = conn.execute("SELECT total_tokens, match_status FROM agent_runs WHERE invocation_id = 'inv-noid'").fetchone()
+    sub_row = conn.execute("SELECT agent_name, invocation_id, input_tokens, match_status FROM agent_runs WHERE agent_id = 'xyz'").fetchone()
+    conn.close()
+    assert hook_row == (None, "unmatched_hook")
+    assert sub_row == ("xyz", None, 50, "transcript_only")
 
 
 def test_connect_db_never_downgrades_user_version(tmp_path):
     db = tmp_path / "metrics.db"
     analyze.connect_db(db).close()
     conn = sqlite3.connect(str(db))
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
     conn.execute("PRAGMA user_version = 9")
     conn.commit()
     conn.close()

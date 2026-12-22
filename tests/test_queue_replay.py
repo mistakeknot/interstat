@@ -163,18 +163,43 @@ def test_agent_run_keeps_its_type_and_is_claimed_by_its_transcript(db):
     queue = events.with_name("failed_inserts.jsonl")
     queue.write_text("{broken\n" + lines({
         "timestamp": "2026-01-01T00:00:00Z", "session_id": "s", "agent_name": "reviewer",
-        "subagent_type": "kit:reviewer", "description": "look", "invocation_id": "i", "result_length": 3,
-        "bead_id": "b-1", "phase": "p"}))
+        "subagent_type": "kit:reviewer", "description": "look", "invocation_id": "i",
+        "tool_use_id": "toolu_rev1", "result_length": 3, "bead_id": "b-1", "phase": "p"}))
     analyze.replay_failed_inserts(conn, queue)
-    assert conn.execute("SELECT agent_name, subagent_type, description, bead_id, parsed_at FROM agent_runs"
-                        ).fetchall() == [("reviewer", "kit:reviewer", "look", "b-1", None)]
+    assert conn.execute("SELECT agent_name, subagent_type, description, bead_id, parsed_at, match_status FROM agent_runs"
+                        ).fetchall() == [("reviewer", "kit:reviewer", "look", "b-1", None, "unmatched_hook")]
     assert queue.with_name(queue.name + ".rejected").read_text() == "{broken\n"
     run = {"timestamp": "2026-01-01T00:01:00Z", "session_id": "s", "agent_name": "kit:reviewer",
+           "tool_use_id": "toolu_rev1", "agent_id": "rev1",
            "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_creation_tokens": 0,
            "total_tokens": 2, "model": "m", "api_equivalent_cost_usd": None, "pricing_unknowns": "[]",
-           "source_path": "t.jsonl", "usage_breakdown": []}
+           "source_path": "/p/s/subagents/agent-rev1.jsonl", "usage_breakdown": []}
     assert analyze.write_session_runs(conn, {"s": [run]}) == 1
     assert count(conn, "agent_runs") == 1
+    assert conn.execute("SELECT subagent_type, description, bead_id, match_status FROM agent_runs").fetchall() == [
+        ("kit:reviewer", "look", "b-1", "matched")
+    ]
+
+
+def test_agent_run_without_exact_id_is_not_claimed_by_name(db):
+    conn, events = db
+    queue = events.with_name("failed_inserts.jsonl")
+    queue.write_text(lines({
+        "timestamp": "2026-01-01T00:00:00Z", "session_id": "s", "agent_name": "reviewer",
+        "subagent_type": "kit:reviewer", "description": "look", "invocation_id": "i-noid",
+        "result_length": 3, "bead_id": "b-1", "phase": "p"}))
+    analyze.replay_failed_inserts(conn, queue)
+    run = {"timestamp": "2026-01-01T00:01:00Z", "session_id": "s", "agent_name": "kit:reviewer",
+           "agent_id": "rev2",
+           "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_creation_tokens": 0,
+           "total_tokens": 2, "model": "m", "api_equivalent_cost_usd": None, "pricing_unknowns": "[]",
+           "source_path": "/p/s/subagents/agent-rev2.jsonl", "usage_breakdown": []}
+    assert analyze.write_session_runs(conn, {"s": [run]}) == 1
+    assert count(conn, "agent_runs") == 2
+    assert conn.execute("SELECT total_tokens, match_status FROM agent_runs ORDER BY id").fetchall() == [
+        (None, "unmatched_hook"),
+        (2, "transcript_only"),
+    ]
 
 
 def test_main_replays_what_the_hook_queued(db, tmp_path):

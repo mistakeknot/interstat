@@ -185,29 +185,89 @@ def test_analyze_keys_rows_by_transcript_and_writes_the_breakdown(tmp_path, fail
     assert conn.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0] == 3
 
 
-def test_analyze_claims_the_oldest_unparsed_hook_row_of_the_same_subagent_type(tmp_path, failed_inserts):
-    db = tmp_path / "metrics.db"
-    conn = analyze.connect_db(db)
-    for ts, desc in (("2026-09-01T10:59:30.000Z", "subagent aaa"), ("2026-09-02T11:59:30.000Z", "subagent bbb")):
+def test_analyze_matches_hook_rows_by_exact_id_and_leaves_no_id_unmatched(tmp_path, failed_inserts):
+    # Exact-ID version: hook rows carrying agent_id matching subagents/agent-<id>.jsonl merge cleanly.
+    db_exact = tmp_path / "exact.db"
+    conn = analyze.connect_db(db_exact)
+    for ts, desc, ag_id, inv_id in (
+        ("2026-09-01T10:59:30.000Z", "subagent aaa", "aaa", "inv-aaa"),
+        ("2026-09-02T11:59:30.000Z", "subagent bbb", "bbb", "inv-bbb"),
+    ):
         conn.execute(
-            "INSERT INTO agent_runs (timestamp, session_id, agent_name, subagent_type, description, wall_clock_ms, result_length) "
-            "VALUES (?, 'S1', 'general-purpose', 'general-purpose', ?, 1000, 10)", (ts, desc))
+            "INSERT INTO agent_invocations (invocation_id, session_id, agent_id, hook_timestamp, "
+            "agent_name, subagent_type, description, wall_clock_ms, result_length) "
+            "VALUES (?, 'S1', ?, ?, 'general-purpose', 'general-purpose', ?, 1000, 10)",
+            (inv_id, ag_id, ts, desc),
+        )
+        conn.execute(
+            "INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, "
+            "description, wall_clock_ms, result_length, agent_id, hook_timestamp, match_status, is_legacy) "
+            "VALUES (?, 'S1', 'general-purpose', ?, 'general-purpose', ?, 1000, 10, ?, ?, 'unmatched_hook', 0)",
+            (ts, inv_id, desc, ag_id, ts),
+        )
     conn.commit()
     conn.close()
-    assert ingest(db) == 0
-    conn = connect(db)
+    assert ingest(db_exact) == 0
+    conn = connect(db_exact)
     rows = [dict(r) for r in conn.execute("SELECT * FROM agent_runs ORDER BY id")]
+    conn.close()
     assert len(rows) == 3
-    assert (rows[0]["source_path"], rows[0]["description"], rows[0]["wall_clock_ms"], rows[0]["subagent_type"]) == (
-        str(SUB_A), "subagent aaa", 1000, "general-purpose")
-    assert (rows[1]["source_path"], rows[1]["description"]) == (str(SUB_B), "subagent bbb")
+    assert (rows[0]["source_path"], rows[0]["description"], rows[0]["wall_clock_ms"], rows[0]["subagent_type"], rows[0]["match_status"]) == (
+        str(SUB_A), "subagent aaa", 1000, "general-purpose", "matched")
+    assert (rows[1]["source_path"], rows[1]["description"], rows[1]["match_status"]) == (str(SUB_B), "subagent bbb", "matched")
     assert (rows[0]["input_tokens"], rows[1]["input_tokens"]) == (100, 300)
     assert rows[2]["source_path"] == str(S1) and rows[2]["agent_name"] == "main-session"
 
+    # No-ID version: hook rows without tool_use_id or agent_id stay separate and marked unmatched_hook.
+    db_noid = tmp_path / "noid.db"
+    conn = analyze.connect_db(db_noid)
+    for ts, desc, inv_id in (
+        ("2026-09-01T10:59:30.000Z", "subagent aaa", "inv-noid-1"),
+        ("2026-09-02T11:59:30.000Z", "subagent bbb", "inv-noid-2"),
+    ):
+        conn.execute(
+            "INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, "
+            "description, wall_clock_ms, result_length, hook_timestamp, match_status, is_legacy) "
+            "VALUES (?, 'S1', 'general-purpose', ?, 'general-purpose', ?, 1000, 10, ?, 'unmatched_hook', 0)",
+            (ts, inv_id, desc, ts),
+        )
+    conn.commit()
+    conn.close()
+    assert ingest(db_noid) == 0
+    conn = connect(db_noid)
+    unmatched = conn.execute(
+        "SELECT description, total_tokens, match_status FROM agent_runs WHERE source_path IS NULL ORDER BY id"
+    ).fetchall()
+    parsed = conn.execute(
+        "SELECT source_path, input_tokens FROM agent_runs WHERE source_path IS NOT NULL ORDER BY source_path"
+    ).fetchall()
+    conn.close()
+    assert [tuple(r) for r in unmatched] == [
+        ("subagent aaa", None, "unmatched_hook"),
+        ("subagent bbb", None, "unmatched_hook"),
+    ]
+    assert len(parsed) == 3
 
-def test_backfill_adopts_legacy_rows_once_and_prints_a_coverage_receipt(tmp_path, failed_inserts, capsys):
+
+def test_backfill_preserves_legacy_rows_without_name_adoption_and_prints_coverage_receipt(tmp_path, failed_inserts, capsys):
     db = tmp_path / "metrics.db"
-    conn = analyze.connect_db(db)
+    conn = sqlite3.connect(str(db))
+    # Build a pre-v8 (v7) DB containing legacy rows without source_path / exact IDs.
+    conn.executescript(
+        """
+        CREATE TABLE agent_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,
+            session_id TEXT NOT NULL, agent_name TEXT NOT NULL, invocation_id TEXT,
+            subagent_type TEXT, description TEXT, wall_clock_ms INTEGER,
+            result_length INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+            cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+            total_tokens INTEGER, model TEXT, api_equivalent_cost_usd REAL,
+            parsed_at TEXT, bead_id TEXT DEFAULT '', phase TEXT DEFAULT '',
+            source_path TEXT, pricing_unknowns TEXT
+        );
+        PRAGMA user_version = 7;
+        """
+    )
     insert_legacy_row(conn, "S1", "main-session", model="claude-fable-5-1", inp=1, out=1, cost_usd=0.5, ts="2026-09-02T18:00:06.000Z")
     insert_legacy_row(conn, "S1", "general-purpose", model="claude-sonnet-5", inp=1, out=1, cost_usd=0.5,
                       ts="2026-09-02T12:00:00.000Z", subagent_type="general-purpose")
@@ -217,18 +277,28 @@ def test_backfill_adopts_legacy_rows_once_and_prints_a_coverage_receipt(tmp_path
     receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert receipt == {
         "rows_before": 3,
-        "rows_after": 4,
+        "rows_after": 6,
         "transcripts_seen": 3,
         "transcripts_stored": 3,
-        "rows_without_source_path": 1,
+        "rows_without_source_path": 3,
         "rows_ttl_unreported": 1,
     }
     conn = connect(db)
     rows = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM agent_runs ORDER BY id")}
-    assert rows[1]["source_path"] == str(S1) and (rows[1]["input_tokens"], rows[1]["output_tokens"]) == (35, 450)
-    assert rows[2]["source_path"] == str(SUB_A) and rows[2]["input_tokens"] == 100
-    assert rows[3]["source_path"] is None and rows[3]["session_id"] == "GONE" and rows[3]["input_tokens"] == 7
-    assert rows[4]["source_path"] == str(SUB_B)
+    # Legacy rows are marked legacy and never overwritten by name matching.
+    for leg_id in (1, 2, 3):
+        assert rows[leg_id]["is_legacy"] == 1 and rows[leg_id]["match_status"] == "legacy"
+        assert rows[leg_id]["source_path"] is None
+    by_sp = {r["source_path"]: r for r in rows.values() if r["source_path"]}
+    assert set(by_sp) == {str(S1), str(SUB_A), str(SUB_B)}
+    assert (by_sp[str(S1)]["input_tokens"], by_sp[str(S1)]["output_tokens"]) == (35, 450)
+    assert by_sp[str(SUB_A)]["input_tokens"] == 100
+    assert by_sp[str(SUB_B)]["input_tokens"] == 300
+    conn.close()
+    # Second backfill is idempotent: no new rows created.
+    assert analyze.main(["--backfill", "--db", str(db), "--conversations-dir", str(PROJECTS)]) == 0
+    receipt2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt2["rows_before"] == 6 and receipt2["rows_after"] == 6
 
 
 # --- reports: by model, by lane, by day from the breakdown; legacy rows still counted ----

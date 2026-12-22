@@ -113,7 +113,7 @@ teardown() {
   bash "$PLUGIN_DIR/scripts/init-db.sh" >/dev/null 2>&1
   bash "$PLUGIN_DIR/scripts/init-db.sh" >/dev/null 2>&1
   version=$(sqlite3 "$TEST_DB" "PRAGMA user_version")
-    [ "$version" = "7" ]
+    [ "$version" = "8" ]
 }
 
 # --- Empty State ---

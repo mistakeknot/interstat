@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Relabel historical false 'error' rows in tool_selection_events to 'unknown'.
+"""Relabel historical false 'error' rows in tool_selection_events to 'unknown',
+with an atomic per-row change log and selective `--undo`.
 
 Dry-run by default: reads the database without modifying database contents
-unless `--apply` is explicitly passed. When no WAL/SHM/journal sidecar files
-exist, dry-run opens with `mode=ro&immutable=1` so SQLite creates no `-wal` or
-`-shm` sidecars; when an active `-wal`/`-shm`/`-journal` sidecar exists, dry-run
-opens with `mode=ro` so uncheckpointed WAL frames are included (SQLite may
-touch `-shm` in that case to coordinate WAL reads).
+unless `--apply` or `--undo` is explicitly passed. When no WAL/SHM/journal
+sidecar files exist, dry-run opens with `mode=ro&immutable=1` so SQLite creates
+no `-wal` or `-shm` sidecars; when an active `-wal`/`-shm`/`-journal` sidecar
+exists, dry-run opens with `mode=ro` so uncheckpointed WAL frames are included
+(SQLite may touch `-shm` in that case to coordinate WAL reads).
 
 Why 'unknown' instead of 'success':
   Pre-0.3.8 `hooks/post-tool-all.sh` read `.tool_output` (absent in Claude Code
@@ -32,21 +33,49 @@ Cohorts:
       - outcome = 'success' (post-fix verified PostToolUse rows)
       - outcome = 'unknown' with non-empty error_message (defensive guard)
       - any row outside optional --since / --before cutoff
+
+Bounded apply, selective undo, and full restore:
+  1. Preview bounded cohort (read-only):
+       python3 scripts/relabel-false-errors.py --db <metrics.db> \
+         --since 2026-12-15T00:00:00Z --before 2026-12-19T00:00:00Z
+  2. Apply bounded relabel with a verified pre-mutation backup and atomic change log:
+       python3 scripts/relabel-false-errors.py --db <metrics.db> \
+         --since 2026-12-15T00:00:00Z --before 2026-12-19T00:00:00Z \
+         --backup <new-backup.db> --apply
+     Every modified row is recorded in `relabel_runs` / `relabel_changes` with
+     its exact row id, `--since`/`--before` time filters, old values, and new values.
+  3. Selective undo (preserves newer inserts, excluded rows, and intervening edits):
+       python3 scripts/relabel-false-errors.py --db <metrics.db> --undo --dry-run
+       python3 scripts/relabel-false-errors.py --db <metrics.db> --undo [--run-id <id>]
+     Restores only rows recorded for that run whose current
+     `(outcome, failure_category, failure_signals)` still matches what `--apply`
+     wrote, and reports every skipped row (modified or deleted). Never run an
+     unguarded SQL `UPDATE ... WHERE outcome='unknown'` (it omits `--since`/`--before`
+     filters and overwrites unrelated or subsequently corrected rows).
+  4. Full quiescent restore (when no newer writes need to be preserved):
+     stop writers, verify `PRAGMA integrity_check` on `<new-backup.db>`, replace
+     `<metrics.db>` and remove stale `-wal`/`-shm` sidecars.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import sqlite3
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 DEFAULT_DB = Path.home() / ".claude" / "interstat" / "metrics.db"
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def sqlite_file_uri(path: Path, **params: str) -> str:
@@ -67,35 +96,36 @@ def _sidecars_exist(db_path: Path) -> bool:
     )
 
 
-def inspect_readonly(
-    db_path: Path,
-    since: str | None = None,
-    before: str | None = None,
-) -> tuple[dict[str, Any], str]:
-    """Inspect cohorts read-only, avoiding WAL/SHM creation when no sidecars exist."""
+def _connect_readonly(db_path: Path) -> tuple[sqlite3.Connection, str]:
     if not _sidecars_exist(db_path):
         conn = sqlite3.connect(
             sqlite_file_uri(db_path, mode="ro", immutable="1"),
             uri=True,
             timeout=10.0,
         )
-        try:
-            report = inspect_cohorts(conn, since=since, before=before)
-        finally:
-            conn.close()
         if not _sidecars_exist(db_path):
-            return report, "ro-immutable"
-
+            return conn, "ro-immutable"
+        conn.close()
     conn = sqlite3.connect(
         sqlite_file_uri(db_path, mode="ro"),
         uri=True,
         timeout=10.0,
     )
+    return conn, "ro-wal"
+
+
+def inspect_readonly(
+    db_path: Path,
+    since: str | None = None,
+    before: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Inspect cohorts read-only, avoiding WAL/SHM creation when no sidecars exist."""
+    conn, mode = _connect_readonly(db_path)
     try:
         report = inspect_cohorts(conn, since=since, before=before)
     finally:
         conn.close()
-    return report, "ro-wal"
+    return report, mode
 
 
 def _time_clause(since: str | None, before: str | None) -> tuple[str, list[str]]:
@@ -288,7 +318,6 @@ def create_verified_backup(db_path: Path, backup_path: Path) -> dict[str, Any]:
     """Create, verify, and atomically publish a rollback backup without clobbering."""
     _validate_backup_destination(db_path, backup_path)
     backup_path.parent.mkdir(parents=True, exist_ok=True)
-    # Re-check after parent creation in case parent resolution changed.
     _validate_backup_destination(db_path, backup_path)
 
     tmp_fd, tmp_name = tempfile.mkstemp(
@@ -316,7 +345,6 @@ def create_verified_backup(db_path: Path, backup_path: Path) -> dict[str, Any]:
 
         verification = verify_backup_file(tmp_path, expected_rows=expected_rows)
 
-        # Atomic no-clobber link prevents overwriting an existing destination even under races.
         try:
             os.link(str(tmp_path), str(backup_path))
         except FileExistsError as exc:
@@ -334,55 +362,294 @@ def create_verified_backup(db_path: Path, backup_path: Path) -> dict[str, Any]:
         raise
 
 
+def _ensure_changelog_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS relabel_runs (
+            run_id TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL,
+            since_filter TEXT,
+            before_filter TEXT,
+            relabelled_count INTEGER NOT NULL DEFAULT 0,
+            cleaned_count INTEGER NOT NULL DEFAULT 0,
+            undone_at TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS relabel_changes (
+            run_id TEXT NOT NULL,
+            event_id INTEGER NOT NULL,
+            old_outcome TEXT NOT NULL,
+            old_failure_category TEXT,
+            old_failure_signals TEXT,
+            new_outcome TEXT NOT NULL,
+            new_failure_category TEXT,
+            new_failure_signals TEXT,
+            PRIMARY KEY (run_id, event_id)
+        )"""
+    )
+
+
 def apply_relabel(
     conn: sqlite3.Connection,
     since: str | None = None,
     before: str | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
+    """Relabel eligible rows and atomically record every exact row change for `--undo`."""
     extra, params = _time_clause(since, before)
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        cur1 = conn.execute(
+        _ensure_changelog_tables(conn)
+
+        relabel_targets = conn.execute(
             f"""
-            UPDATE tool_selection_events
-            SET outcome = 'unknown',
-                failure_category = NULL,
-                failure_signals = NULL
+            SELECT id, outcome, failure_category, failure_signals
+            FROM tool_selection_events
             WHERE outcome = 'error'
               AND (error_message IS NULL OR error_message = '')
               {extra}
+            ORDER BY id ASC
             """,
             params,
-        )
-        relabelled = cur1.rowcount
+        ).fetchall()
 
-        cur2 = conn.execute(
+        clean_targets = conn.execute(
             f"""
-            UPDATE tool_selection_events
-            SET failure_category = NULL,
-                failure_signals = NULL
+            SELECT id, outcome, failure_category, failure_signals
+            FROM tool_selection_events
             WHERE outcome = 'unknown'
               AND (error_message IS NULL OR error_message = '')
               AND (failure_category IS NOT NULL OR failure_signals IS NOT NULL)
               {extra}
+            ORDER BY id ASC
             """,
             params,
+        ).fetchall()
+
+        all_targets = relabel_targets + clean_targets
+        if not all_targets:
+            conn.execute("COMMIT")
+            return {
+                "run_id": None,
+                "relabelled_error_to_unknown": 0,
+                "cleaned_existing_unknown_metadata": 0,
+            }
+
+        run_id = f"relabel-{uuid.uuid4().hex[:12]}"
+        applied_at = _utc_now_iso()
+
+        if relabel_targets:
+            conn.executemany(
+                """UPDATE tool_selection_events
+                   SET outcome = 'unknown',
+                       failure_category = NULL,
+                       failure_signals = NULL
+                   WHERE id = ?""",
+                [(int(r[0]),) for r in relabel_targets],
+            )
+        if clean_targets:
+            conn.executemany(
+                """UPDATE tool_selection_events
+                   SET failure_category = NULL,
+                       failure_signals = NULL
+                   WHERE id = ?""",
+                [(int(r[0]),) for r in clean_targets],
+            )
+
+        # Verify in the same transaction that every target row holds the exact new values.
+        expected_ids = [int(r[0]) for r in all_targets]
+        for idx in range(0, len(expected_ids), 500):
+            chunk = expected_ids[idx : idx + 500]
+            placeholders = ",".join("?" * len(chunk))
+            actual = {
+                int(r[0]): (r[1], r[2], r[3])
+                for r in conn.execute(
+                    f"SELECT id, outcome, failure_category, failure_signals "
+                    f"FROM tool_selection_events WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+            }
+            for eid in chunk:
+                if actual.get(eid) != ("unknown", None, None):
+                    raise RuntimeError(
+                        f"Relabel verification failed for event_id={eid}: got {actual.get(eid)!r}"
+                    )
+
+        conn.execute(
+            """INSERT INTO relabel_runs (
+                   run_id, applied_at, since_filter, before_filter,
+                   relabelled_count, cleaned_count, undone_at
+               ) VALUES (?, ?, ?, ?, ?, ?, NULL)""",
+            (run_id, applied_at, since, before, len(relabel_targets), len(clean_targets)),
         )
-        cleaned_unknown = cur2.rowcount
+        conn.executemany(
+            """INSERT INTO relabel_changes (
+                   run_id, event_id,
+                   old_outcome, old_failure_category, old_failure_signals,
+                   new_outcome, new_failure_category, new_failure_signals
+               ) VALUES (?, ?, ?, ?, ?, 'unknown', NULL, NULL)""",
+            [(run_id, int(r[0]), r[1], r[2], r[3]) for r in all_targets],
+        )
+
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
     return {
-        "relabelled_error_to_unknown": int(relabelled),
-        "cleaned_existing_unknown_metadata": int(cleaned_unknown),
+        "run_id": run_id,
+        "relabelled_error_to_unknown": len(relabel_targets),
+        "cleaned_existing_unknown_metadata": len(clean_targets),
+    }
+
+
+def _select_undo_run(conn: sqlite3.Connection, run_id: str | None) -> tuple[Any, ...]:
+    has_runs = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='relabel_runs'"
+    ).fetchone()
+    has_changes = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='relabel_changes'"
+    ).fetchone()
+    if not has_runs or not has_changes:
+        raise ValueError("No relabel change log found in database; cannot perform selective undo.")
+
+    if run_id:
+        row = conn.execute(
+            """SELECT run_id, applied_at, since_filter, before_filter,
+                      relabelled_count, cleaned_count, undone_at
+               FROM relabel_runs WHERE run_id = ?""",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Relabel run not found: {run_id}")
+        if row[6] is not None:
+            raise ValueError(f"Relabel run {run_id} was already undone at {row[6]}.")
+        return row
+
+    row = conn.execute(
+        """SELECT run_id, applied_at, since_filter, before_filter,
+                  relabelled_count, cleaned_count, undone_at
+           FROM relabel_runs
+           WHERE undone_at IS NULL
+           ORDER BY rowid DESC LIMIT 1"""
+    ).fetchone()
+    if row is None:
+        raise ValueError("No active (un-undone) relabel run found to undo.")
+    return row
+
+
+def undo_relabel(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Selectively undo a recorded relabel run.
+
+    Restores ONLY rows recorded in relabel_changes for that run AND ONLY where
+    the current (outcome, failure_category, failure_signals) still matches what
+    relabel wrote. Rows deleted or modified after relabel are skipped and reported.
+    """
+    if not dry_run:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        run_row = _select_undo_run(conn, run_id)
+        target_run_id, applied_at, since_f, before_f, _, _, _ = run_row
+
+        changes = conn.execute(
+            """SELECT event_id,
+                      old_outcome, old_failure_category, old_failure_signals,
+                      new_outcome, new_failure_category, new_failure_signals
+               FROM relabel_changes
+               WHERE run_id = ?
+               ORDER BY event_id ASC""",
+            (target_run_id,),
+        ).fetchall()
+
+        restored = 0
+        skipped_modified = 0
+        skipped_deleted = 0
+        skipped_details: list[dict[str, Any]] = []
+
+        for event_id, old_out, old_cat, old_sig, new_out, new_cat, new_sig in changes:
+            cur = conn.execute(
+                """SELECT outcome, failure_category, failure_signals
+                   FROM tool_selection_events WHERE id = ?""",
+                (event_id,),
+            ).fetchone()
+            if cur is None:
+                skipped_deleted += 1
+                skipped_details.append({"event_id": int(event_id), "reason": "deleted"})
+                continue
+            if tuple(cur) != (new_out, new_cat, new_sig):
+                skipped_modified += 1
+                skipped_details.append(
+                    {
+                        "event_id": int(event_id),
+                        "reason": "modified",
+                        "expected_outcome": new_out,
+                        "current_outcome": cur[0],
+                    }
+                )
+                continue
+
+            if not dry_run:
+                upd = conn.execute(
+                    """UPDATE tool_selection_events
+                       SET outcome = ?,
+                           failure_category = ?,
+                           failure_signals = ?
+                       WHERE id = ?
+                         AND outcome IS ?
+                         AND failure_category IS ?
+                         AND failure_signals IS ?""",
+                    (old_out, old_cat, old_sig, event_id, new_out, new_cat, new_sig),
+                )
+                if upd.rowcount != 1:
+                    raise RuntimeError(f"Undo update was ignored for event_id={event_id}")
+                verify = conn.execute(
+                    "SELECT outcome, failure_category, failure_signals FROM tool_selection_events WHERE id = ?",
+                    (event_id,),
+                ).fetchone()
+                if verify != (old_out, old_cat, old_sig):
+                    raise RuntimeError(f"Undo verification failed for event_id={event_id}")
+            restored += 1
+
+        undone_at = None
+        if not dry_run:
+            undone_at = _utc_now_iso()
+            conn.execute(
+                "UPDATE relabel_runs SET undone_at = ? WHERE run_id = ?",
+                (undone_at, target_run_id),
+            )
+            conn.execute("COMMIT")
+    except Exception:
+        if not dry_run and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+    return {
+        "mode": "undo-dry-run" if dry_run else "undo",
+        "run_id": target_run_id,
+        "applied_at": applied_at,
+        "undone_at": undone_at,
+        "window": {"since": since_f, "before": before_f},
+        "recorded_changes": len(changes),
+        "restored": restored,
+        "skipped": skipped_modified + skipped_deleted,
+        "skipped_modified": skipped_modified,
+        "skipped_deleted": skipped_deleted,
+        "skipped_details": skipped_details,
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Relabel historical false 'error' rows in tool_selection_events (dry-run by default)."
+        description=(
+            "Relabel historical false 'error' rows in tool_selection_events "
+            "(dry-run by default; --apply records a change log; --undo selectively restores it)."
+        )
     )
     parser.add_argument(
         "--db",
@@ -400,7 +667,21 @@ def main() -> int:
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="Apply relabelling in an atomic SQLite transaction (default: dry-run, read-only)",
+        help="Apply relabelling in an atomic SQLite transaction and record exact row changes for --undo",
+    )
+    parser.add_argument(
+        "--undo",
+        action="store_true",
+        help="Selectively restore rows changed by a recorded relabel run where current values still match",
+    )
+    parser.add_argument(
+        "--run-id",
+        help="Specific relabel run_id to target with --undo (defaults to latest active run)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview --undo without modifying the database (default mode for relabel)",
     )
     parser.add_argument(
         "--backup",
@@ -414,7 +695,65 @@ def main() -> int:
         print(f"Database not found: {db_path}", file=sys.stderr)
         return 1
 
-    if not args.apply:
+    if args.undo:
+        if args.since is not None or args.before is not None:
+            print(
+                "--since and --before cannot be combined with --undo; "
+                "--undo uses the exact row list recorded for the relabel run.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.backup is not None:
+            print("--backup is only supported with --apply.", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            conn, read_mode = _connect_readonly(db_path)
+            try:
+                result = undo_relabel(conn, run_id=args.run_id, dry_run=True)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            finally:
+                conn.close()
+            result["db"] = str(db_path)
+            result["read_mode"] = read_mode
+        else:
+            conn = sqlite3.connect(
+                sqlite_file_uri(db_path, mode="rw"),
+                uri=True,
+                timeout=10.0,
+                isolation_level=None,
+            )
+            try:
+                result = undo_relabel(conn, run_id=args.run_id, dry_run=False)
+            except (ValueError, RuntimeError, sqlite3.Error) as exc:
+                print(f"Undo failed: {exc}", file=sys.stderr)
+                return 2
+            finally:
+                conn.close()
+            result["db"] = str(db_path)
+
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            win = result["window"]
+            print(
+                f"MODE: {result['mode']} | db={db_path} | run_id={result['run_id']} "
+                f"(window: since={win['since']} before={win['before']})"
+            )
+            print(f"  Recorded changes: {result['recorded_changes']}")
+            print(f"  Restored:         {result['restored']}")
+            print(
+                f"  Skipped:          {result['skipped']} "
+                f"(modified={result['skipped_modified']}, deleted={result['skipped_deleted']})"
+            )
+        return 0
+
+    if args.run_id is not None:
+        print("--run-id requires --undo.", file=sys.stderr)
+        return 2
+
+    if not args.apply or args.dry_run:
         if args.backup is not None:
             print(
                 "--backup requires --apply; refusing to imply a backup was written in dry-run mode.",
@@ -485,19 +824,24 @@ def main() -> int:
     finally:
         conn.close()
 
+    run_id = applied.get("run_id")
     out = {
         "mode": "apply",
         "db": str(db_path),
+        "run_id": run_id,
         "backup": args.backup,
         "backup_verification": backup_verification,
-        "applied": applied,
+        "applied": {
+            "relabelled_error_to_unknown": applied["relabelled_error_to_unknown"],
+            "cleaned_existing_unknown_metadata": applied["cleaned_existing_unknown_metadata"],
+        },
         "before": before_report,
         "after": after_report,
     }
     if args.json:
         print(json.dumps(out, indent=2))
     else:
-        print(f"MODE: apply | db={db_path}")
+        print(f"MODE: apply | db={db_path} | run_id={run_id}")
         if backup_verification is not None:
             print(
                 f"  Verified backup: {args.backup} "
@@ -510,6 +854,8 @@ def main() -> int:
         print(
             f"  Cleaned existing 'unknown' metadata: {applied['cleaned_existing_unknown_metadata']}"
         )
+        if run_id:
+            print(f"  Selective undo: python3 scripts/relabel-false-errors.py --db {db_path} --undo --run-id {run_id}")
     return 0
 
 

@@ -8,13 +8,15 @@ setup() {
   export PLUGIN_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   HOOK_SCRIPT="${SCRIPT_DIR}/post-task.sh"
   TEST_DB="${HOME}/.claude/interstat/metrics.db"
+  PHASE_DIR="${INTERSTAT_TMP_DIR:-/tmp}"
+  mkdir -p "$PHASE_DIR"
   BEAD_V2="mk-f3-v2-$$-${BATS_TEST_NUMBER}"
   BEAD_MISSING="mk-f3-missing-$$-${BATS_TEST_NUMBER}"
 }
 
 teardown() {
   chmod -R u+w "$TEST_TMP_DIR" 2>/dev/null || true
-  rm -f "/tmp/interstat-phase-${BEAD_V2}" "/tmp/interstat-phase-${BEAD_MISSING}"
+  rm -f "${PHASE_DIR}/interstat-phase-${BEAD_V2}" "${PHASE_DIR}/interstat-phase-${BEAD_MISSING}"
   export HOME="$ORIG_HOME"
   rm -rf "$TEST_TMP_DIR"
 }
@@ -81,7 +83,7 @@ teardown() {
   [ -z "$output" ]
 }
 
-@test "hook repairs v7 DB upgraded from v2 by analyze.connect_db missing bead_id and phase" {
+@test "hook repairs v8 DB missing bead_id and phase columns" {
   mkdir -p "$HOME/.claude/interstat"
   sqlite3 "$TEST_DB" <<'SQL'
 CREATE TABLE agent_runs (
@@ -102,24 +104,13 @@ CREATE TABLE agent_runs (
   model TEXT,
   parsed_at TEXT
 );
-PRAGMA user_version = 2;
+PRAGMA user_version = 8;
 SQL
 
-  # Reproduce authentic analyze.connect_db() upgrade: sets user_version=7 without bead_id/phase.
-  python3 - "$PLUGIN_DIR/scripts" "$TEST_DB" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from analyze import connect_db
-conn = connect_db(Path(sys.argv[2]))
-conn.commit()
-conn.close()
-PY
-
-  [ "$(sqlite3 "$TEST_DB" "PRAGMA user_version;")" = "7" ]
+  [ "$(sqlite3 "$TEST_DB" "PRAGMA user_version;")" = "8" ]
   [ "$(sqlite3 "$TEST_DB" "SELECT COUNT(*) FROM pragma_table_info('agent_runs') WHERE name IN ('bead_id','phase');")" = "0" ]
 
-  printf 'executing' > "/tmp/interstat-phase-${BEAD_V2}"
+  printf 'executing' > "${PHASE_DIR}/interstat-phase-${BEAD_V2}"
   CLAVAIN_BEAD_ID="$BEAD_V2" run bash "$HOOK_SCRIPT" <<< '{"session_id":"test-f3-v2","tool_name":"Task","tool_input":{"subagent_type":"fd-quality","prompt":"test","description":"v2 drift"},"tool_output":"ok"}'
   [ "$status" -eq 0 ]
 
@@ -127,12 +118,12 @@ PY
   [ "$row" = "fd-quality|${BEAD_V2}|executing" ]
 }
 
-@test "hook repairs v7 DB missing agent_runs table and preserves bead attribution" {
+@test "hook repairs v8 DB missing agent_runs table and preserves bead attribution" {
   mkdir -p "$HOME/.claude/interstat"
-  sqlite3 "$TEST_DB" "PRAGMA user_version = 7;"
+  sqlite3 "$TEST_DB" "PRAGMA user_version = 8;"
   [ "$(sqlite3 "$TEST_DB" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='agent_runs';")" = "0" ]
 
-  printf 'shipping' > "/tmp/interstat-phase-${BEAD_MISSING}"
+  printf 'shipping' > "${PHASE_DIR}/interstat-phase-${BEAD_MISSING}"
   CLAVAIN_BEAD_ID="$BEAD_MISSING" run bash "$HOOK_SCRIPT" <<< '{"session_id":"test-f3-missing","tool_name":"Task","tool_input":{"subagent_type":"fd-correctness","prompt":"test"},"tool_output":"ok"}'
   [ "$status" -eq 0 ]
 
@@ -154,12 +145,28 @@ PY
   mkdir -p "$HOME/.claude/interstat"
   printf 'not a valid sqlite database' > "$TEST_DB"
 
-  # A file size limit of 0 fails every write, as a full disk does.
-  run bash -c 'trap "" XFSZ; ulimit -f 0; printf %s "$2" | bash "$1" 2>&1 >/dev/null | cat' _ \
+  out_file="$TEST_TMP_DIR/f4-stdout.txt"
+  err_file="$TEST_TMP_DIR/f4-stderr.txt"
+  fifo_out="$TEST_TMP_DIR/f4-stdout.fifo"
+  fifo_err="$TEST_TMP_DIR/f4-stderr.fifo"
+  mkfifo "$fifo_out" "$fifo_err"
+
+  # A file size limit of 0 fails every regular-file write, as a full disk does;
+  # routing stdout/stderr over FIFOs preserves the hook's true exit status and stdout.
+  run bash -c '
+    cat "$3" >"$5" & p1=$!
+    cat "$4" >"$6" & p2=$!
+    rc=0
+    (trap "" XFSZ; ulimit -f 0; printf %s "$2" | bash "$1") >"$3" 2>"$4" || rc=$?
+    wait "$p1" "$p2"
+    exit "$rc"
+  ' _ \
     "$HOOK_SCRIPT" \
-    '{"session_id":"test-f4-corrupt","tool_name":"Task","tool_input":{"subagent_type":"fd-safety"},"tool_output":"x"}'
+    '{"session_id":"test-f4-corrupt","tool_name":"Task","tool_input":{"subagent_type":"fd-safety"},"tool_output":"x"}' \
+    "$fifo_out" "$fifo_err" "$out_file" "$err_file"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"failed_inserts.jsonl failed"* ]]
+  [ ! -s "$out_file" ]
+  [[ "$(cat "$err_file")" == *"failed_inserts.jsonl failed"* ]]
 }
 
 @test "hook stays silent exit 0 when DB directory is read-only" {

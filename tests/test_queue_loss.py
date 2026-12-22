@@ -193,13 +193,49 @@ def run(start: str, end: str, name: str = "helper", source: str = "/x/agent-abc.
 @pytest.mark.parametrize("name", ["helper", "abc"])
 def test_hook_record_replayed_after_its_transcript_is_one_run(box, name):
     conn, data, _, _ = box
-    analyze.write_session_runs(conn, {"s1": [run("2026-01-01T10:00:00Z", "2026-01-01T10:05:00Z", name)]})
+    analyze.write_session_runs(
+        conn,
+        {
+            "s1": [
+                run(
+                    "2026-01-01T10:00:00Z",
+                    "2026-01-01T10:05:00Z",
+                    name,
+                    source="/x/subagents/agent-abc.jsonl",
+                    agent_id="abc",
+                    tool_use_id="toolu_1" if name == "helper" else None,
+                )
+            ]
+        },
+    )
     (data / "failed_inserts.jsonl").write_text(json.dumps({
         "timestamp": "2026-01-01T10:05:02Z", "session_id": "s1", "agent_name": "helper",
-        "subagent_type": "helper", "invocation_id": "call-1", "bead_id": "demo-1"}) + "\n")
+        "subagent_type": "helper", "invocation_id": "call-1",
+        "tool_use_id": "toolu_1" if name == "helper" else None,
+        "agent_id": None if name == "helper" else "abc",
+        "bead_id": "demo-1"}) + "\n")
     replay(conn, data)
-    rows = conn.execute("SELECT agent_name, invocation_id, bead_id, total_tokens FROM agent_runs").fetchall()
-    assert rows == [("helper", "call-1", "demo-1", 2)]
+    rows = conn.execute("SELECT agent_name, invocation_id, bead_id, total_tokens, match_status FROM agent_runs").fetchall()
+    assert rows == [("helper", "call-1", "demo-1", 2, "matched")]
+
+
+def test_hook_record_without_exact_id_stays_separate_and_unmatched(box):
+    conn, data, _, _ = box
+    analyze.write_session_runs(
+        conn,
+        {"s1": [run("2026-01-01T10:00:00Z", "2026-01-01T10:05:00Z", "helper", source="/x/subagents/agent-abc.jsonl", agent_id="abc")]},
+    )
+    (data / "failed_inserts.jsonl").write_text(json.dumps({
+        "timestamp": "2026-01-01T10:05:02Z", "session_id": "s1", "agent_name": "helper",
+        "subagent_type": "helper", "invocation_id": "call-noid", "bead_id": "demo-1"}) + "\n")
+    replay(conn, data)
+    rows = conn.execute(
+        "SELECT agent_name, invocation_id, total_tokens, match_status FROM agent_runs ORDER BY id"
+    ).fetchall()
+    assert rows == [
+        ("helper", None, 2, "transcript_only"),
+        ("helper", "call-noid", None, "unmatched_hook"),
+    ]
 
 
 def test_attribution_is_read_after_the_write_lock_is_taken(box, monkeypatch):

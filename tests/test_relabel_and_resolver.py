@@ -357,12 +357,17 @@ def test_historical_backfill_ignores_live_claims_and_updates_bead_phase_as_pair(
     assert len(clean_rows) == 4
     assert all(r[2] == "" and r[3] == "" for r in clean_rows), clean_rows
 
-    # 2. Existing historical row with bead_id='hist-bead' and phase='' must NOT acquire CLAVAIN_PHASE
+    # 2. Exact-ID hook with bead_id='hist-bead' and phase='' must NOT acquire CLAVAIN_PHASE,
+    #    while a no-ID hook row stays separate and unmatched.
     db_hist = _init_db(tmp_path / "hist")
     conn = sqlite3.connect(str(db_hist))
     conn.execute(
-        """INSERT INTO agent_runs (timestamp, session_id, agent_name, subagent_type, bead_id, phase)
-           VALUES ('2026-02-16T10:01:30Z', 'test-session-1', 'fd-arch', 'fd-arch', 'hist-bead', '')"""
+        """INSERT INTO agent_invocations (invocation_id, session_id, agent_id, hook_timestamp, agent_name, subagent_type, bead_id, phase)
+           VALUES ('inv-hist-1', 'test-session-1', 'fd-arch', '2026-02-16T10:01:30Z', 'fd-arch', 'fd-arch', 'hist-bead', '')"""
+    )
+    conn.execute(
+        """INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, bead_id, phase, agent_id, hook_timestamp, hook_bead_id, hook_phase, match_status, is_legacy)
+           VALUES ('2026-02-16T10:01:30Z', 'test-session-1', 'fd-arch', 'inv-hist-1', 'fd-arch', 'hist-bead', '', 'fd-arch', '2026-02-16T10:01:30Z', 'hist-bead', '', 'unmatched_hook', 0)"""
     )
     conn.commit()
     conn.close()
@@ -391,7 +396,34 @@ def test_historical_backfill_ignores_live_claims_and_updates_bead_phase_as_pair(
     assert hist_rows["main-session"] == "hist-bead|", hist_rows
     assert malformed_row == ("", "")
 
-    # 3. Contemporaneous tool_selection_events evidence IS used as a consistent pair
+    # 2b. No-ID hook row without agent_id/tool_use_id stays separate and unmatched
+    db_noid = _init_db(tmp_path / "hist_noid")
+    conn = sqlite3.connect(str(db_noid))
+    conn.execute(
+        """INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, bead_id, phase, hook_timestamp, hook_bead_id, hook_phase, match_status, is_legacy)
+           VALUES ('2026-02-16T10:01:30Z', 'test-session-1', 'fd-arch', 'inv-noid-hist', 'fd-arch', 'hist-bead', '', '2026-02-16T10:01:30Z', 'hist-bead', '', 'unmatched_hook', 0)"""
+    )
+    conn.commit()
+    conn.close()
+    assert analyze.main(
+        [
+            "--conversations-dir",
+            str(PLUGIN_DIR / "tests" / "fixtures" / "sessions"),
+            "--backfill",
+            "--db",
+            str(db_noid),
+        ]
+    ) == 0
+    conn = sqlite3.connect(str(db_noid))
+    noid_rows = conn.execute(
+        "SELECT source_path IS NOT NULL, total_tokens, match_status FROM agent_runs "
+        "WHERE session_id='test-session-1' AND agent_name='fd-arch' ORDER BY id"
+    ).fetchall()
+    conn.close()
+    assert noid_rows == [(0, None, "unmatched_hook"), (1, 30000, "transcript_only")]
+
+    # 3. Contemporaneous tool_selection_events evidence IS used as a consistent pair;
+    #    exact-ID hook with empty phase keeps its own recorded pair ('contemp-bead', '').
     db_contemp = _init_db(tmp_path / "contemp")
     conn = sqlite3.connect(str(db_contemp))
     conn.execute(
@@ -399,10 +431,13 @@ def test_historical_backfill_ignores_live_claims_and_updates_bead_phase_as_pair(
                timestamp, session_id, seq, tool_name, outcome, bead_id, phase
            ) VALUES ('2026-02-16T10:00:02Z', 'test-session-1', 1, 'Read', 'success', 'contemp-bead', 'executing')"""
     )
-    # Also seed an existing agent_runs row with a DIFFERENT historical bead and empty phase
     conn.execute(
-        """INSERT INTO agent_runs (timestamp, session_id, agent_name, subagent_type, bead_id, phase)
-           VALUES ('2026-02-16T10:01:30Z', 'test-session-1', 'fd-arch', 'fd-arch', 'contemp-bead', '')"""
+        """INSERT INTO agent_invocations (invocation_id, session_id, agent_id, hook_timestamp, agent_name, subagent_type, bead_id, phase)
+           VALUES ('inv-contemp-1', 'test-session-1', 'fd-arch', '2026-02-16T10:01:30Z', 'fd-arch', 'fd-arch', 'contemp-bead', '')"""
+    )
+    conn.execute(
+        """INSERT INTO agent_runs (timestamp, session_id, agent_name, invocation_id, subagent_type, bead_id, phase, agent_id, hook_timestamp, hook_bead_id, hook_phase, match_status, is_legacy)
+           VALUES ('2026-02-16T10:01:30Z', 'test-session-1', 'fd-arch', 'inv-contemp-1', 'fd-arch', 'contemp-bead', '', 'fd-arch', '2026-02-16T10:01:30Z', 'contemp-bead', '', 'unmatched_hook', 0)"""
     )
     conn.commit()
     conn.close()
@@ -426,9 +461,7 @@ def test_historical_backfill_ignores_live_claims_and_updates_bead_phase_as_pair(
         ).fetchall()
     )
     conn.close()
-    # Existing row with bead already set keeps its exact recorded pair ('contemp-bead', '')
     assert contemp_rows["fd-arch"] == "contemp-bead|", contemp_rows
-    # New main-session row inherits consistent contemporaneous pair from session DB evidence
     assert contemp_rows["main-session"] == "contemp-bead|executing", contemp_rows
 
 

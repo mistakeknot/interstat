@@ -232,7 +232,8 @@ fi
 _warn_sql=""
 interstat_warning_sql_var _warn_sql "$warning_reason" "$timestamp" "$session_id"
 
-_event_sql="INSERT INTO tool_selection_events (
+_event_sql="CREATE TEMP TABLE _interstat_verify (ok INTEGER NOT NULL CHECK(ok = 1));
+INSERT INTO tool_selection_events (
     timestamp, session_id, seq, tool_name, tool_input_summary,
     outcome, error_message, preceding_tool, retry_of_seq, bead_id, phase
 ) VALUES (
@@ -247,7 +248,26 @@ _event_sql="INSERT INTO tool_selection_events (
     ${retry_of_seq},
     '${_sql_bead}',
     '${_sql_phase}'
-);"
+);
+INSERT INTO _interstat_verify
+SELECT CASE WHEN changes() = 1 AND EXISTS (
+    SELECT 1 FROM tool_selection_events
+    WHERE id = last_insert_rowid()
+      AND timestamp = '${_sql_ts}'
+      AND session_id = '${_sql_sid}'
+      AND seq = ${seq}
+      AND tool_name = '${_sql_tool}'
+      AND tool_input_summary IS '${_sql_input}'
+      AND outcome = '${_sql_outcome}'
+      AND error_message IS ${_sql_err}
+      AND failure_category IS NULL
+      AND failure_signals IS NULL
+      AND preceding_tool IS ${_sql_prev}
+      AND retry_of_seq IS ${retry_of_seq}
+      AND bead_id = '${_sql_bead}'
+      AND phase = '${_sql_phase}'
+) THEN 1 ELSE 0 END;
+DROP TABLE _interstat_verify;"
 
 _db_rc=0
 _db_err=""
