@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Relabel historical false 'error' rows in tool_selection_events to 'unknown'.
 
-Dry-run by default: opens the database strictly read-only (`mode=ro`) and
-writes nothing unless `--apply` is explicitly passed.
+Dry-run by default: reads the database without modifying database contents
+unless `--apply` is explicitly passed. When no WAL/SHM/journal sidecar files
+exist, dry-run opens with `mode=ro&immutable=1` so SQLite creates no `-wal` or
+`-shm` sidecars; when an active `-wal`/`-shm`/`-journal` sidecar exists, dry-run
+opens with `mode=ro` so uncheckpointed WAL frames are included (SQLite may
+touch `-shm` in that case to coordinate WAL reads).
 
 Why 'unknown' instead of 'success':
   Pre-0.3.8 `hooks/post-tool-all.sh` read `.tool_output` (absent in Claude Code
@@ -27,7 +31,7 @@ Cohorts:
       - outcome = 'error' with non-empty error_message (defensive guard)
       - outcome = 'success' (post-fix verified PostToolUse rows)
       - outcome = 'unknown' with non-empty error_message (defensive guard)
-      - any row outside optional --before cutoff
+      - any row outside optional --since / --before cutoff
 """
 
 from __future__ import annotations
@@ -35,13 +39,63 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 DEFAULT_DB = Path.home() / ".claude" / "interstat" / "metrics.db"
+
+
+def sqlite_file_uri(path: Path, **params: str) -> str:
+    """Build a properly percent-encoded SQLite file: URI."""
+    abs_path = os.path.abspath(str(path))
+    encoded = quote(abs_path, safe="/")
+    if params:
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        return f"file:{encoded}?{query}"
+    return f"file:{encoded}"
+
+
+def _sidecars_exist(db_path: Path) -> bool:
+    base = str(db_path)
+    return any(
+        os.path.lexists(f"{base}{suffix}")
+        for suffix in ("-wal", "-shm", "-journal")
+    )
+
+
+def inspect_readonly(
+    db_path: Path,
+    since: str | None = None,
+    before: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Inspect cohorts read-only, avoiding WAL/SHM creation when no sidecars exist."""
+    if not _sidecars_exist(db_path):
+        conn = sqlite3.connect(
+            sqlite_file_uri(db_path, mode="ro", immutable="1"),
+            uri=True,
+            timeout=10.0,
+        )
+        try:
+            report = inspect_cohorts(conn, since=since, before=before)
+        finally:
+            conn.close()
+        if not _sidecars_exist(db_path):
+            return report, "ro-immutable"
+
+    conn = sqlite3.connect(
+        sqlite_file_uri(db_path, mode="ro"),
+        uri=True,
+        timeout=10.0,
+    )
+    try:
+        report = inspect_cohorts(conn, since=since, before=before)
+    finally:
+        conn.close()
+    return report, "ro-wal"
 
 
 def _time_clause(since: str | None, before: str | None) -> tuple[str, list[str]]:
@@ -179,6 +233,107 @@ def inspect_cohorts(
     }
 
 
+def _validate_backup_destination(db_path: Path, backup_path: Path) -> None:
+    """Refuse existing backup destinations, symlinks, and source DB/sidecar aliases."""
+    if os.path.lexists(str(backup_path)):
+        raise ValueError(
+            f"Backup destination already exists: {backup_path} (refusing to overwrite rollback copy)"
+        )
+
+    db_real = Path(os.path.realpath(str(db_path)))
+    forbidden_reals = {
+        db_real,
+        Path(f"{db_real}-wal"),
+        Path(f"{db_real}-shm"),
+        Path(f"{db_real}-journal"),
+    }
+
+    backup_parent_real = Path(os.path.realpath(str(backup_path.parent)))
+    backup_target_real = backup_parent_real / backup_path.name
+    if backup_target_real in forbidden_reals or backup_path.resolve(strict=False) in forbidden_reals:
+        raise ValueError(
+            f"Backup destination aliases source database or sidecar: {backup_path}"
+        )
+
+
+def verify_backup_file(backup_path: Path, expected_rows: int) -> dict[str, Any]:
+    """Verify backup integrity and row count before any source mutation."""
+    if not backup_path.is_file() or backup_path.stat().st_size == 0:
+        raise RuntimeError(f"Backup verification failed: empty or missing file {backup_path}")
+
+    conn = sqlite3.connect(
+        sqlite_file_uri(backup_path, mode="ro", immutable="1"),
+        uri=True,
+        timeout=10.0,
+    )
+    try:
+        integrity = [row[0] for row in conn.execute("PRAGMA integrity_check").fetchall()]
+        if integrity != ["ok"]:
+            raise RuntimeError(f"Backup integrity_check failed: {integrity!r}")
+        row_count = int(
+            conn.execute("SELECT COUNT(*) FROM tool_selection_events").fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+    if row_count != expected_rows:
+        raise RuntimeError(
+            f"Backup row count mismatch: backup has {row_count} rows, source had {expected_rows}"
+        )
+
+    return {"integrity_check": "ok", "row_count": row_count}
+
+
+def create_verified_backup(db_path: Path, backup_path: Path) -> dict[str, Any]:
+    """Create, verify, and atomically publish a rollback backup without clobbering."""
+    _validate_backup_destination(db_path, backup_path)
+    backup_path.parent.mkdir(parents=True, exist_ok=True)
+    # Re-check after parent creation in case parent resolution changed.
+    _validate_backup_destination(db_path, backup_path)
+
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=".relabel-backup-",
+        suffix=".tmp",
+        dir=str(backup_path.parent),
+    )
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        src = sqlite3.connect(
+            sqlite_file_uri(db_path, mode="ro"),
+            uri=True,
+            timeout=10.0,
+        )
+        dst = sqlite3.connect(str(tmp_path), timeout=10.0)
+        try:
+            src.backup(dst)
+            expected_rows = int(
+                src.execute("SELECT COUNT(*) FROM tool_selection_events").fetchone()[0]
+            )
+        finally:
+            dst.close()
+            src.close()
+
+        verification = verify_backup_file(tmp_path, expected_rows=expected_rows)
+
+        # Atomic no-clobber link prevents overwriting an existing destination even under races.
+        try:
+            os.link(str(tmp_path), str(backup_path))
+        except FileExistsError as exc:
+            raise ValueError(
+                f"Backup destination already exists: {backup_path} (refusing to overwrite rollback copy)"
+            ) from exc
+        os.unlink(str(tmp_path))
+        return verification
+    except Exception:
+        if os.path.lexists(str(tmp_path)):
+            try:
+                os.unlink(str(tmp_path))
+            except OSError:
+                pass
+        raise
+
+
 def apply_relabel(
     conn: sqlite3.Connection,
     since: str | None = None,
@@ -249,7 +404,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--backup",
-        help="Optional backup file path created before --apply modifies the database",
+        help="New backup file path created and verified before --apply modifies the database (refuses existing paths)",
     )
     parser.add_argument("--json", action="store_true", help="Output JSON report")
     args = parser.parse_args()
@@ -260,18 +415,30 @@ def main() -> int:
         return 1
 
     if not args.apply:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
-        try:
-            report = inspect_cohorts(conn, since=args.since, before=args.before)
-        finally:
-            conn.close()
-        out = {"mode": "dry-run", "db": str(db_path), "report": report}
+        if args.backup is not None:
+            print(
+                "--backup requires --apply; refusing to imply a backup was written in dry-run mode.",
+                file=sys.stderr,
+            )
+            return 2
+        report, read_mode = inspect_readonly(db_path, since=args.since, before=args.before)
+        out = {
+            "mode": "dry-run",
+            "read_mode": read_mode,
+            "db": str(db_path),
+            "report": report,
+        }
         if args.json:
             print(json.dumps(out, indent=2))
         else:
             e = report["eligible"]
             x = report["excluded"]
-            print(f"MODE: dry-run (read-only, no writes) | db={db_path}")
+            mode_note = (
+                "read-only immutable, no DB or sidecar writes"
+                if read_mode == "ro-immutable"
+                else "read-only against active WAL; DB rows unchanged, SQLite may touch -shm"
+            )
+            print(f"MODE: dry-run ({mode_note}) | db={db_path}")
             print(f"Total rows in scope: {report['total_rows']}")
             print(
                 f"  ELIGIBLE relabel 'error' -> 'unknown' (empty error_message): "
@@ -290,21 +457,27 @@ def main() -> int:
             print(f"    verified 'success':            {x['verified_success']['count']}")
             print(f"    'unknown' with error_message:  {x['unknown_with_error_message']['count']}")
             print(f"    'unknown' already clean:       {x['unknown_already_clean']['count']}")
-            print("Re-run with --apply (and optionally --backup <path>) to execute.")
+            print("Re-run with --apply (and --backup <new-path>) to execute.")
         return 0
 
-    if args.backup:
+    backup_verification: dict[str, Any] | None = None
+    if args.backup is not None:
+        if not args.backup.strip():
+            print("Backup destination path must not be empty.", file=sys.stderr)
+            return 2
         backup_path = Path(args.backup).expanduser()
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
-        dst = sqlite3.connect(str(backup_path), timeout=10.0)
         try:
-            src.backup(dst)
-        finally:
-            dst.close()
-            src.close()
+            backup_verification = create_verified_backup(db_path, backup_path)
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+            print(f"Backup refused or verification failed: {exc}", file=sys.stderr)
+            return 2
 
-    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    conn = sqlite3.connect(
+        sqlite_file_uri(db_path, mode="rw"),
+        uri=True,
+        timeout=10.0,
+        isolation_level=None,
+    )
     try:
         before_report = inspect_cohorts(conn, since=args.since, before=args.before)
         applied = apply_relabel(conn, since=args.since, before=args.before)
@@ -316,6 +489,7 @@ def main() -> int:
         "mode": "apply",
         "db": str(db_path),
         "backup": args.backup,
+        "backup_verification": backup_verification,
         "applied": applied,
         "before": before_report,
         "after": after_report,
@@ -324,6 +498,12 @@ def main() -> int:
         print(json.dumps(out, indent=2))
     else:
         print(f"MODE: apply | db={db_path}")
+        if backup_verification is not None:
+            print(
+                f"  Verified backup: {args.backup} "
+                f"(integrity_check={backup_verification['integrity_check']}, "
+                f"rows={backup_verification['row_count']})"
+            )
         print(
             f"  Relabelled 'error' -> 'unknown': {applied['relabelled_error_to_unknown']}"
         )

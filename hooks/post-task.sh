@@ -1,13 +1,100 @@
 #!/usr/bin/env bash
-# PostToolUse:Task hook — capture agent dispatch events into SQLite
+# PostToolUse:Task|Agent hook — capture agent dispatch events into SQLite
 set -uo pipefail
 trap 'exit 0' ERR
+
+_interstat_now_ms() {
+    local _rt="${EPOCHREALTIME:-}"
+    if [[ -n "$_rt" ]]; then
+        _rt="${_rt/,/.}"
+        local _sec="${_rt%%.*}"
+        local _frac="${_rt#*.}000"
+        if [[ "$_sec" =~ ^[0-9]+$ && "${_frac:0:3}" =~ ^[0-9]{3}$ ]]; then
+            printf -v "$1" '%s' "$(( _sec * 1000 + 10#${_frac:0:3} ))"
+            return 0
+        fi
+    fi
+    local _s=0
+    printf -v _s '%(%s)T' -1
+    printf -v "$1" '%s' "$(( _s * 1000 ))"
+}
+
+_HOOK_START_MS=0
+_interstat_now_ms _HOOK_START_MS
+_HOOK_BUDGET_MS="${INTERSTAT_HOOK_DEADLINE_MS:-3000}"
+[[ "$_HOOK_BUDGET_MS" =~ ^[0-9]+$ ]] || _HOOK_BUDGET_MS=3000
+_HOOK_DEADLINE_MS=$(( _HOOK_START_MS + _HOOK_BUDGET_MS ))
+_STEP_CAP_MS="${INTERSTAT_HOOK_BUSY_TIMEOUT_MS:-750}"
+[[ "$_STEP_CAP_MS" =~ ^[0-9]+$ ]] || _STEP_CAP_MS=750
+_PRE_CAP_MS=250
+
+_interstat_step_timeout_ms() {
+    local _out_var="$1" _cap="$2" _now=0 _rem=0
+    _interstat_now_ms _now
+    _rem=$(( _HOOK_DEADLINE_MS - _now ))
+    if (( _rem <= 0 )); then
+        printf -v "$_out_var" '%s' "0"
+        return 0
+    fi
+    if (( _rem > _cap )); then
+        _rem="$_cap"
+    fi
+    printf -v "$_out_var" '%s' "$_rem"
+}
+
+_interstat_session_key() {
+    local _out_var="$1" _raw="$2" _hash="" _prefix=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        IFS=' ' read -r _hash _ < <(printf '%s' "$_raw" | sha256sum) || true
+    elif command -v shasum >/dev/null 2>&1; then
+        IFS=' ' read -r _hash _ < <(printf '%s' "$_raw" | shasum -a 256) || true
+    else
+        _hash="$(printf '%s' "$_raw" | cksum 2>/dev/null | awk '{printf "%s_%s", $1, $2}' || true)"
+    fi
+    _prefix="${_raw//[^a-zA-Z0-9_-]/_}"
+    _prefix="${_prefix:0:32}"
+    if [[ -z "$_prefix" || "$_prefix" == -* ]]; then
+        _prefix="s_${_prefix}"
+    fi
+    printf -v "$_out_var" '%s-%s' "$_prefix" "${_hash:0:16}"
+}
+
+_is_lock_err() {
+    local _rc="$1" _el="${2,,}"
+    if [ "$_rc" -eq 5 ] || [ "$_rc" -eq 6 ]; then
+        return 0
+    fi
+    case "$_el" in
+        *"database is locked"*|*"database table is locked"*|*"database is busy"*|*"locking protocol"*)
+            return 0 ;;
+    esac
+    return 1
+}
+
+_is_unrecoverable_db_err() {
+    local _el="${1,,}"
+    case "$_el" in
+        *"readonly database"*|*"not a database"*|*"database disk image is malformed"*|*"disk i/o error"*|*"unable to open database"*)
+            return 0 ;;
+    esac
+    return 1
+}
+
+_is_event_schema_err() {
+    local _el="${1,,}"
+    case "$_el" in
+        *"no such table: agent_runs"*|*"table agent_runs has no column named"*)
+            return 0 ;;
+    esac
+    return 1
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INIT_DB_SCRIPT="${SCRIPT_DIR}/../scripts/init-db.sh"
 DATA_DIR="${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}"
 DB_PATH="${DATA_DIR}/metrics.db"
 FAILED_INSERTS_PATH="${DATA_DIR}/failed_inserts.jsonl"
+TMP_DIR="${INTERSTAT_TMP_DIR:-/tmp}"
 
 # shellcheck source=lib-bead-resolve.sh
 source "${SCRIPT_DIR}/lib-bead-resolve.sh"
@@ -43,24 +130,26 @@ _jq_vars="$(printf '%s' "$INPUT" | jq -r '
   end
 ' 2>/dev/null || true)"
 
-[ -n "$_jq_vars" ] && eval "$_jq_vars"
+if [ -n "$_jq_vars" ]; then
+    eval "$_jq_vars"
+fi
 
 agent_name="${subagent_type:-unknown}"
 result_length="${#tool_output}"
-invocation_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || printf '')"
 timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+invocation_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || printf '%s-%s-%s' "$timestamp" "$$" "$RANDOM")"
 
 if [ -z "${agent_name}" ] || [ "${agent_name}" = "null" ]; then
-  agent_name="unknown"
+    agent_name="unknown"
 fi
 if [ -z "${subagent_type}" ] || [ "${subagent_type}" = "null" ]; then
-  subagent_type=""
+    subagent_type=""
 fi
 if [ -z "${description}" ] || [ "${description}" = "null" ]; then
-  description=""
+    description=""
 fi
 if [ -z "${result_length}" ]; then
-  result_length=0
+    result_length=0
 fi
 
 # Resolve bead_id + phase via explicit override, env, or fast cached T3/Beads resolver
@@ -72,44 +161,66 @@ warning_reason="$INTERSTAT_RESOLVED_WARNING"
 mkdir -p "$DATA_DIR" >/dev/null 2>&1 || true
 
 # Verify DB exists, user_version >= 7, and agent_runs has all required columns.
-# Single fast SQLite query preserves healthy v7 and v9+ fast paths while repairing
-# schema drift at v7 (e.g., v2 DB upgraded by analyze.connect_db without bead_id/phase,
-# or v7 DB missing agent_runs).
+# Distinguishes lock/unrecoverable DB errors from schema drift so contention never
+# triggers init-db or exceeds the hook deadline.
 _ran_init=0
 _need_init=0
+_skip_db_write=0
+_db_rc=0
+_db_err=""
+
 if [[ ! -f "$DB_PATH" ]]; then
     _need_init=1
 else
-    _schema_state="$(sqlite3 "$DB_PATH" ".timeout 5000" \
-      "SELECT (SELECT user_version FROM pragma_user_version), \
-              (SELECT COUNT(*) FROM pragma_table_info('agent_runs') \
-               WHERE name IN ('timestamp','session_id','agent_name','subagent_type','description','invocation_id','result_length','bead_id','phase'));" \
-      2>/dev/null || true)"
-    _uv="${_schema_state%%|*}"
-    _req_cols="${_schema_state#*|}"
-    if [[ "$_schema_state" != *"|"* ]] || [[ ! "$_uv" =~ ^[0-9]+$ ]] || [[ ! "$_req_cols" =~ ^[0-9]+$ ]] \
-       || (( _uv < 7 )) || (( _req_cols < 9 )); then
-        _need_init=1
+    _pre_ms=0
+    _interstat_step_timeout_ms _pre_ms "$_PRE_CAP_MS"
+    if (( _pre_ms >= 50 )); then
+        _pre_rc=0
+        _schema_out="$(sqlite3 "$DB_PATH" ".timeout ${_pre_ms}" \
+          "SELECT (SELECT user_version FROM pragma_user_version), \
+                  (SELECT COUNT(*) FROM pragma_table_info('agent_runs') \
+                   WHERE name IN ('timestamp','session_id','agent_name','subagent_type','description','invocation_id','result_length','bead_id','phase'));" \
+          2>&1)" || _pre_rc=$?
+        if [ "$_pre_rc" -ne 0 ] && { _is_lock_err "$_pre_rc" "$_schema_out" || _is_unrecoverable_db_err "$_schema_out"; }; then
+            _skip_db_write=1
+            _db_rc="$_pre_rc"
+            _db_err="$_schema_out"
+        else
+            _uv="${_schema_out%%|*}"
+            _req_cols="${_schema_out#*|}"
+            if [[ "$_schema_out" != *"|"* ]] || [[ ! "$_uv" =~ ^[0-9]+$ ]] || [[ ! "$_req_cols" =~ ^[0-9]+$ ]] \
+               || (( _uv < 7 )) || (( _req_cols < 9 )); then
+                _need_init=1
+            fi
+        fi
+    else
+        _skip_db_write=1
+        _db_rc=5
+        _db_err="hook deadline exceeded before schema check"
     fi
 fi
 
 if (( _need_init )); then
-    _ran_init=1
-    bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
+    _init_ms=0
+    _interstat_step_timeout_ms _init_ms "$_STEP_CAP_MS"
+    if (( _init_ms >= 100 )); then
+        _ran_init=1
+        INTERSTAT_INIT_BUSY_TIMEOUT_MS="$_init_ms" bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
+    fi
 fi
 
 _sql_timestamp="${timestamp//\'/\'\'}"
 _sql_session_id="${session_id//\'/\'\'}"
 _sql_agent_name="${agent_name//\'/\'\'}"
 if [ -n "$subagent_type" ]; then
-  _sql_subagent_type="'${subagent_type//\'/\'\'}'"
+    _sql_subagent_type="'${subagent_type//\'/\'\'}'"
 else
-  _sql_subagent_type="NULL"
+    _sql_subagent_type="NULL"
 fi
 if [ -n "$description" ]; then
-  _sql_description="'${description//\'/\'\'}'"
+    _sql_description="'${description//\'/\'\'}'"
 else
-  _sql_description="NULL"
+    _sql_description="NULL"
 fi
 _sql_invocation_id="${invocation_id//\'/\'\'}"
 _sql_bead_id="${bead_id//\'/\'\'}"
@@ -117,13 +228,7 @@ _sql_phase="${phase//\'/\'\'}"
 _warn_sql=""
 interstat_warning_sql_var _warn_sql "$warning_reason" "$timestamp" "$session_id"
 
-insert_status=0
-insert_err=""
-_run_insert() {
-  insert_status=0
-  insert_err="$(sqlite3 "$DB_PATH" <<SQL 2>&1 >/dev/null
-PRAGMA busy_timeout=5000;
-INSERT INTO agent_runs (
+_event_sql="INSERT INTO agent_runs (
   timestamp,
   session_id,
   agent_name,
@@ -143,27 +248,71 @@ INSERT INTO agent_runs (
   ${result_length},
   '${_sql_bead_id}',
   '${_sql_phase}'
-);
-${_warn_sql}
+);"
+
+_run_tx() {
+    local _body="$1" _ms="$2"
+    _db_rc=0
+    _db_err="$(sqlite3 -bail "$DB_PATH" <<SQL 2>&1 >/dev/null
+PRAGMA busy_timeout=${_ms};
+BEGIN IMMEDIATE;
+${_body}
+COMMIT;
 SQL
-)" || insert_status=$?
+)" || _db_rc=$?
+    return "$_db_rc"
 }
 
-_run_insert
+_stored=0
+if [ "$_skip_db_write" -eq 0 ]; then
+    _step_ms=0
+    _interstat_step_timeout_ms _step_ms "$_STEP_CAP_MS"
+    if (( _step_ms >= 50 )); then
+        if _run_tx "${_event_sql}
+${_warn_sql}" "$_step_ms"; then
+            _stored=1
+        else
+            # 1. Bounded one-shot repair if agent_runs table/column is missing, then retry full tx.
+            if [ "$_ran_init" -eq 0 ] && _is_event_schema_err "$_db_err"; then
+                _interstat_step_timeout_ms _step_ms "$_STEP_CAP_MS"
+                if (( _step_ms >= 100 )); then
+                    _ran_init=1
+                    INTERSTAT_INIT_BUSY_TIMEOUT_MS="$_step_ms" bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
+                    _interstat_step_timeout_ms _step_ms "$_STEP_CAP_MS"
+                    if (( _step_ms >= 50 )); then
+                        if _run_tx "${_event_sql}
+${_warn_sql}" "$_step_ms"; then
+                            _stored=1
+                        fi
+                    fi
+                fi
+            fi
 
-# Bounded one-shot repair + retry if insert failed due to missing table/column.
-if [ "$insert_status" -ne 0 ] && [ "$_ran_init" -eq 0 ] \
-   && [[ "$insert_err" == *"no such table"* || "$insert_err" == *"no such column"* || "$insert_err" == *"has no column named"* ]]; then
-  _ran_init=1
-  bash "$INIT_DB_SCRIPT" >/dev/null 2>&1 || true
-  _run_insert
+            # 2. Separate from migration: if warning SQL was present and failure was not
+            #    contention, unrecoverable DB error, or agent_runs schema error, retry event alone.
+            #    Prior failed transaction rolled back via -bail, so event is stored at most once.
+            if [ "$_stored" -eq 0 ] && [ -n "$_warn_sql" ] \
+               && ! _is_lock_err "$_db_rc" "$_db_err" \
+               && ! _is_unrecoverable_db_err "$_db_err" \
+               && ! _is_event_schema_err "$_db_err"; then
+                _interstat_step_timeout_ms _step_ms "$_STEP_CAP_MS"
+                if (( _step_ms >= 50 )); then
+                    if _run_tx "$_event_sql" "$_step_ms"; then
+                        _stored=1
+                    fi
+                fi
+            fi
+        fi
+    else
+        _db_rc=5
+        _db_err="hook deadline exceeded before insert"
+    fi
 fi
 
-if [ "$insert_status" -ne 0 ] && [ -d "$DATA_DIR" ] \
+if [ "$_stored" -eq 0 ] && [ -d "$DATA_DIR" ] \
    && { [ -w "$DATA_DIR" ] || { [ -f "$FAILED_INSERTS_PATH" ] && [ -w "$FAILED_INSERTS_PATH" ]; }; }; then
-  _fb_err=""
-  if ! _fb_err="$({
-    jq -cn \
+    _fb_err=""
+    _fb_rec="$(jq -cn \
       --arg timestamp "$timestamp" \
       --arg session_id "$session_id" \
       --arg agent_name "$agent_name" \
@@ -183,71 +332,91 @@ if [ "$insert_status" -ne 0 ] && [ -d "$DATA_DIR" ] \
         result_length: $result_length,
         bead_id: $bead_id,
         phase: $phase
-      }' >> "$FAILED_INSERTS_PATH"
-  } 2>&1)"; then
-    _ins_msg="${insert_err//$'\n'/; }"
-    _fb_msg="${_fb_err//$'\n'/; }"
-    printf 'interstat: post-task insert failed (%s) and fallback append to %s failed (%s)\n' \
-      "${_ins_msg:-exit $insert_status}" "$FAILED_INSERTS_PATH" "${_fb_msg:-write error}" >&2
-  fi
+      }' 2>/dev/null || true)"
+    if [ -n "$_fb_rec" ]; then
+        if ! _fb_err="$({
+            exec 8>>"$FAILED_INSERTS_PATH" || exit 1
+            if command -v flock >/dev/null 2>&1; then
+                flock -w 0.3 8 2>/dev/null || true
+            fi
+            _wrc=0
+            printf '%s\n' "$_fb_rec" >&8 || _wrc=$?
+            if command -v flock >/dev/null 2>&1; then
+                flock -u 8 2>/dev/null || true
+            fi
+            exec 8>&- 2>/dev/null || true
+            exit "$_wrc"
+        } 2>&1)"; then
+            _ins_msg="${_db_err//$'\n'/; }"
+            _fb_msg="${_fb_err//$'\n'/; }"
+            printf 'interstat: post-task insert failed (%s) and fallback append to %s failed (%s)\n' \
+              "${_ins_msg:-exit $_db_rc}" "$FAILED_INSERTS_PATH" "${_fb_msg:-write error}" >&2
+        fi
+    fi
 fi
 
-# Emit budget alert to interband if sprint budget tracking is active
-_is_interband_lib=""
-_is_repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null || true)"
-for _is_lib_candidate in \
-    "${INTERBAND_LIB:-}" \
-    "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../infra/interband/lib" 2>/dev/null && pwd)/interband.sh" \
-    "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../interband/lib" 2>/dev/null && pwd)/interband.sh" \
-    "${_is_repo_root}/../interband/lib/interband.sh" \
-    "${HOME}/.local/share/interband/lib/interband.sh"; do
-  [[ -n "$_is_lib_candidate" && -f "$_is_lib_candidate" ]] && _is_interband_lib="$_is_lib_candidate" && break
-done
-
-if [[ -n "$_is_interband_lib" && -n "$session_id" ]]; then
-  source "$_is_interband_lib" || true
-
-  # Query total tokens for this session (.timeout is silent, unlike PRAGMA busy_timeout)
-  _is_total=$(sqlite3 "$DB_PATH" ".timeout 5000" \
-    "SELECT COALESCE(SUM(result_length / 4), 0) FROM agent_runs WHERE session_id='${session_id//\'/\'\'}';" \
-    2>/dev/null || echo "0")
-
-  # Guard against non-numeric values
-  _is_budget="${INTERSTAT_TOKEN_BUDGET:-0}"
-  [[ "$_is_budget" =~ ^[0-9]+$ ]] || _is_budget=0
-  [[ "$_is_total" =~ ^[0-9]+$ ]] || _is_total=0
-
-  if [[ "$_is_budget" -gt 0 && "$_is_total" -gt 0 ]]; then
-    _is_pct=$(awk "BEGIN{printf \"%.1f\", ($_is_total / $_is_budget) * 100}" 2>/dev/null || echo "0")
-    _is_pct_int="${_is_pct%.*}"
-    [[ "$_is_pct_int" =~ ^[0-9]+$ ]] || _is_pct_int=0
-
-    # Determine current tier
-    _is_tier=""
-    if [[ "$_is_pct_int" -ge 95 ]]; then _is_tier="critical"
-    elif [[ "$_is_pct_int" -ge 80 ]]; then _is_tier="high"
-    elif [[ "$_is_pct_int" -ge 50 ]]; then _is_tier="medium"
-    fi
-
-    # Only emit at threshold crossings (tier changes), not every event above 50%
-    if [[ -n "$_is_tier" ]]; then
-      _is_tier_file="${INTERSTAT_TMP_DIR:-/tmp}/interstat-budget-tier-${session_id}"
-      _is_last_tier=$(cat "$_is_tier_file" 2>/dev/null || echo "")
-      if [[ "$_is_tier" != "$_is_last_tier" ]]; then
-        printf '%s' "$_is_tier" > "$_is_tier_file" 2>/dev/null || true
-        _is_ib_payload=$(jq -n -c \
-          --argjson pct_consumed "$_is_pct" \
-          --argjson total_tokens "$_is_total" \
-          --arg session_id "$session_id" \
-          --argjson ts "$(date +%s)" \
-          '{pct_consumed:$pct_consumed, total_tokens:$total_tokens, session_id:$session_id, ts:$ts}')
-        _is_ib_file=$(interband_path "interstat" "budget" "$session_id" 2>/dev/null) || _is_ib_file=""
-        if [[ -n "$_is_ib_file" ]]; then
-          interband_write "$_is_ib_file" "interstat" "budget_alert" "$session_id" "$_is_ib_payload" 2>/dev/null || true
+# Emit budget alert to interband if sprint budget tracking is active and budget remains
+_ib_ms=0
+_interstat_step_timeout_ms _ib_ms 250
+if [ "$_stored" -eq 1 ] && (( _ib_ms >= 50 )) && [[ -n "$session_id" ]]; then
+    _is_interband_lib=""
+    _is_repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null || true)"
+    for _is_lib_candidate in \
+        "${INTERBAND_LIB:-}" \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../infra/interband/lib" 2>/dev/null && pwd)/interband.sh" \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../interband/lib" 2>/dev/null && pwd)/interband.sh" \
+        "${_is_repo_root}/../interband/lib/interband.sh" \
+        "${HOME}/.local/share/interband/lib/interband.sh"; do
+        if [[ -n "$_is_lib_candidate" && -f "$_is_lib_candidate" ]]; then
+            _is_interband_lib="$_is_lib_candidate"
+            break
         fi
-      fi
+    done
+
+    if [[ -n "$_is_interband_lib" ]]; then
+        source "$_is_interband_lib" || true
+
+        _is_total=$(sqlite3 -readonly "$DB_PATH" ".timeout ${_ib_ms}" \
+          "SELECT COALESCE(SUM(result_length / 4), 0) FROM agent_runs WHERE session_id='${session_id//\'/\'\'}';" \
+          2>/dev/null || echo "0")
+
+        _is_budget="${INTERSTAT_TOKEN_BUDGET:-0}"
+        [[ "$_is_budget" =~ ^[0-9]+$ ]] || _is_budget=0
+        [[ "$_is_total" =~ ^[0-9]+$ ]] || _is_total=0
+
+        if [[ "$_is_budget" -gt 0 && "$_is_total" -gt 0 ]]; then
+            _is_pct=$(awk "BEGIN{printf \"%.1f\", ($_is_total / $_is_budget) * 100}" 2>/dev/null || echo "0")
+            _is_pct_int="${_is_pct%.*}"
+            [[ "$_is_pct_int" =~ ^[0-9]+$ ]] || _is_pct_int=0
+
+            _is_tier=""
+            if [[ "$_is_pct_int" -ge 95 ]]; then _is_tier="critical"
+            elif [[ "$_is_pct_int" -ge 80 ]]; then _is_tier="high"
+            elif [[ "$_is_pct_int" -ge 50 ]]; then _is_tier="medium"
+            fi
+
+            if [[ -n "$_is_tier" ]]; then
+                _is_session_key=""
+                _interstat_session_key _is_session_key "$session_id"
+                mkdir -p "$TMP_DIR" >/dev/null 2>&1 || true
+                _is_tier_file="${TMP_DIR}/interstat-budget-tier-${_is_session_key}"
+                _is_last_tier=$(cat "$_is_tier_file" 2>/dev/null || echo "")
+                if [[ "$_is_tier" != "$_is_last_tier" ]]; then
+                    printf '%s' "$_is_tier" > "$_is_tier_file" 2>/dev/null || true
+                    _is_ib_payload=$(jq -n -c \
+                      --argjson pct_consumed "$_is_pct" \
+                      --argjson total_tokens "$_is_total" \
+                      --arg session_id "$session_id" \
+                      --argjson ts "$(date +%s)" \
+                      '{pct_consumed:$pct_consumed, total_tokens:$total_tokens, session_id:$session_id, ts:$ts}')
+                    _is_ib_file=$(interband_path "interstat" "budget" "$_is_session_key" 2>/dev/null) || _is_ib_file=""
+                    if [[ -n "$_is_ib_file" ]]; then
+                        interband_write "$_is_ib_file" "interstat" "budget_alert" "$session_id" "$_is_ib_payload" 2>/dev/null || true
+                    fi
+                fi
+            fi
+        fi
     fi
-  fi
 fi
 
 exit 0

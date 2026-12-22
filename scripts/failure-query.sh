@@ -4,8 +4,8 @@
 #
 # Modes:
 #   summary             — Count by failure_category (confirmed failures only)
-#   by-tool             — Failure count per tool_name (unknowns excluded from rate)
-#   by-session          — Failure rate per session (unknowns excluded from rate)
+#   by-tool             — Failure count per tool_name (unknowns/unverified excluded from rate, shown explicitly)
+#   by-session          — Failure rate per session (unknowns/unverified shown; mixed bead attribution explicit)
 #   scale-correlation   — Failure rate bucketed by unique tool count
 #   recent              — Last N failure events (default 20)
 #   raw                 — All events for a session (requires --session-id)
@@ -30,9 +30,14 @@ for arg in "$@"; do
     esac
 done
 
+if [[ ! "$LIMIT" =~ ^[0-9]+$ ]]; then
+    echo '{"error":"--limit must be a non-negative integer"}' >&2
+    exit 2
+fi
+
 case "$MODE" in
     summary)
-        sqlite3 -json "$DB_PATH" <<'SQL'
+        sqlite3 -readonly -json "$DB_PATH" <<'SQL'
 .timeout 5000
 SELECT
     COALESCE(failure_category, 'uncategorized') as category,
@@ -46,13 +51,14 @@ SQL
         ;;
 
     by-tool)
-        sqlite3 -json "$DB_PATH" <<SQL
+        sqlite3 -readonly -json "$DB_PATH" <<SQL
 .timeout 5000
 SELECT
     tool_name,
     COUNT(*) as total_calls,
     SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) as known_calls,
     SUM(CASE WHEN outcome = 'unknown' THEN 1 ELSE 0 END) as unknown_calls,
+    SUM(CASE WHEN COALESCE(outcome, '') NOT IN ('success', 'failure', 'unknown') THEN 1 ELSE 0 END) as unverified_calls,
     SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END) as failures,
     CASE
         WHEN SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) > 0
@@ -73,13 +79,14 @@ SQL
         ;;
 
     by-session)
-        sqlite3 -json "$DB_PATH" <<SQL
+        sqlite3 -readonly -json "$DB_PATH" <<SQL
 .timeout 5000
 SELECT
     session_id,
     COUNT(*) as total_events,
     SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) as known_events,
     SUM(CASE WHEN outcome = 'unknown' THEN 1 ELSE 0 END) as unknown_events,
+    SUM(CASE WHEN COALESCE(outcome, '') NOT IN ('success', 'failure', 'unknown') THEN 1 ELSE 0 END) as unverified_events,
     COUNT(DISTINCT tool_name) as unique_tools,
     SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END) as failures,
     CASE
@@ -93,7 +100,23 @@ SELECT
     END as failure_pct,
     GROUP_CONCAT(DISTINCT CASE WHEN outcome = 'failure' THEN failure_category END) as categories,
     MIN(timestamp) as first_event,
-    bead_id
+    CASE
+        WHEN COUNT(DISTINCT CASE WHEN COALESCE(bead_id, '') != '' THEN bead_id END) = 0
+            THEN ''
+        WHEN COUNT(DISTINCT COALESCE(bead_id, '')) > 1
+            THEN 'mixed'
+        ELSE MAX(bead_id)
+    END as bead_id,
+    CASE
+        WHEN COUNT(DISTINCT CASE WHEN COALESCE(bead_id, '') != '' THEN bead_id END) = 0
+            THEN 'unattributed'
+        WHEN COUNT(DISTINCT COALESCE(bead_id, '')) > 1
+            THEN 'mixed'
+        WHEN MAX(bead_id) = 'ambiguous'
+            THEN 'ambiguous'
+        ELSE 'single'
+    END as bead_attribution,
+    COALESCE(GROUP_CONCAT(DISTINCT NULLIF(bead_id, '')), '') as bead_ids
 FROM tool_selection_events
 GROUP BY session_id
 HAVING failures > 0
@@ -103,7 +126,7 @@ SQL
         ;;
 
     scale-correlation)
-        sqlite3 -json "$DB_PATH" <<'SQL'
+        sqlite3 -readonly -json "$DB_PATH" <<'SQL'
 .timeout 5000
 WITH session_stats AS (
     SELECT
@@ -111,6 +134,7 @@ WITH session_stats AS (
         COUNT(*) as total_events,
         SUM(CASE WHEN outcome IN ('success', 'failure') THEN 1 ELSE 0 END) as known_events,
         SUM(CASE WHEN outcome = 'unknown' THEN 1 ELSE 0 END) as unknown_events,
+        SUM(CASE WHEN COALESCE(outcome, '') NOT IN ('success', 'failure', 'unknown') THEN 1 ELSE 0 END) as unverified_events,
         COUNT(DISTINCT tool_name) as unique_tools,
         SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END) as failures
     FROM tool_selection_events
@@ -128,6 +152,7 @@ SELECT
     SUM(total_events) as total_events,
     SUM(known_events) as known_events,
     SUM(unknown_events) as unknown_events,
+    SUM(unverified_events) as unverified_events,
     SUM(failures) as total_failures,
     CASE
         WHEN SUM(known_events) > 0
@@ -142,7 +167,7 @@ SQL
         ;;
 
     recent)
-        sqlite3 -json "$DB_PATH" <<SQL
+        sqlite3 -readonly -json "$DB_PATH" <<SQL
 .timeout 5000
 SELECT
     id, timestamp, session_id, seq, tool_name,
@@ -160,7 +185,7 @@ SQL
             echo '{"error":"--session-id required for raw mode"}' >&2
             exit 1
         fi
-        sqlite3 -json "$DB_PATH" <<SQL
+        sqlite3 -readonly -json "$DB_PATH" <<SQL
 .timeout 5000
 SELECT * FROM tool_selection_events
 WHERE session_id = '$(printf "%s" "$SESSION_ID" | sed "s/'/''/g")'

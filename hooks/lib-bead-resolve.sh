@@ -6,12 +6,13 @@
 #   INTERSTAT_RESOLVED_PHASE     - sprint phase or "" (never invented)
 #   INTERSTAT_RESOLVED_WARNING   - "" if cleanly resolved, else warning reason
 #
-# Hot-path design (<50 ms target; <1 ms warm cache hit, zero subshell forks):
+# Hot-path design (<50 ms target; no per-session cache, no parent inheritance):
 #   1. Explicit session override file (${INTERSTAT_TMP_DIR:-/tmp}/interstat-bead-<sid>)
 #   2. Explicit env var (CLAVAIN_BEAD_ID)
-#   3. Pure-bash per-session cache (${CACHE_DIR}/session-<safe_sid>.cache)
-#   4. Single read-only sqlite3 query on T3 statev2.sqlite + shared beads-claims.tsv
-#      (never invokes `bd` synchronously on tool calls unless INTERSTAT_RESOLVE_SYNC=1)
+#   3. Tracker-scoped beads-claims-<hash>.tsv snapshot (shared with resolve_bead.py,
+#      serialized via per-tracker nonblocking flock, one shared max age)
+#   4. Single read-only sqlite3 direct thread lookup on T3 statev2.sqlite
+#      (rejects conflicting session -> thread mappings)
 
 _IS_RESOLVE_LIB_SRC="${BASH_SOURCE[0]}"
 case "$_IS_RESOLVE_LIB_SRC" in
@@ -27,115 +28,320 @@ _interstat_now_var() {
     fi
 }
 
+_interstat_valid_session_file_token() {
+    local v="${1:-}"
+    [[ -n "$v" && "$v" != "." && "$v" != ".." && "$v" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+_interstat_valid_bead_file_token() {
+    local v="${1:-}"
+    [[ -n "$v" && "$v" != "." && "$v" != ".." && "$v" =~ ^[A-Za-z0-9._:-]+$ ]]
+}
+
 _interstat_uri_esc_var() {
-    local s="$2"
-    s="${s//%/%25}"
-    s="${s//\?/%3F}"
-    s="${s//#/%23}"
-    printf -v "$1" '%s' "$s"
+    local _ue_out="$1" _ue_p="$2"
+    if [[ "$_ue_p" != /* ]]; then
+        local _ue_dir _ue_base
+        if [[ "$_ue_p" == */* ]]; then
+            _ue_dir="$(cd -P -- "${_ue_p%/*}" 2>/dev/null && pwd -P)" || _ue_dir="$PWD"
+            _ue_base="${_ue_p##*/}"
+        else
+            _ue_dir="$PWD"
+            _ue_base="$_ue_p"
+        fi
+        _ue_p="${_ue_dir}/${_ue_base}"
+    fi
+    while [[ "$_ue_p" == //* ]]; do
+        _ue_p="${_ue_p#/}"
+    done
+    _ue_p="${_ue_p//%/%25}"
+    _ue_p="${_ue_p//\?/%3F}"
+    _ue_p="${_ue_p//#/%23}"
+    _ue_p="${_ue_p// /%20}"
+    printf -v "$_ue_out" '%s' "$_ue_p"
 }
 
 _interstat_read_first_line_var() {
-    local _out_var="$1" _file="$2" _line=""
-    if [[ -f "$_file" ]]; then
-        IFS= read -r _line < "$_file" 2>/dev/null || true
-        _line="${_line#"${_line%%[![:space:]]*}"}"
-        _line="${_line%"${_line##*[![:space:]]}"}"
+    local _rfl_out="$1" _rfl_file="$2" _rfl_line=""
+    if [[ -f "$_rfl_file" ]]; then
+        IFS= read -r _rfl_line < "$_rfl_file" 2>/dev/null || true
+        _rfl_line="${_rfl_line#"${_rfl_line%%[![:space:]]*}"}"
+        _rfl_line="${_rfl_line%"${_rfl_line##*[![:space:]]}"}"
     fi
-    printf -v "$_out_var" '%s' "$_line"
+    printf -v "$_rfl_out" '%s' "$_rfl_line"
+}
+
+_interstat_expand_tilde_var() {
+    local _et_out="$1" _et_val="$2"
+    if [[ "$_et_val" == "~" ]]; then
+        _et_val="${HOME}"
+    elif [[ "$_et_val" == "~/"* ]]; then
+        _et_val="${HOME}/${_et_val#\~/}"
+    fi
+    printf -v "$_et_out" '%s' "$_et_val"
 }
 
 _interstat_find_t3_db_var() {
-    local _out_var="$1" _cand=""
+    local _ft_out="$1" _ft_cand="" _ft_raw=""
     if [[ "${INTERSTAT_T3_DB+x}" == "x" ]]; then
-        [[ -n "$INTERSTAT_T3_DB" && -f "$INTERSTAT_T3_DB" ]] && _cand="$INTERSTAT_T3_DB"
+        _interstat_expand_tilde_var _ft_raw "$INTERSTAT_T3_DB"
+        [[ -n "$_ft_raw" && -f "$_ft_raw" ]] && _ft_cand="$_ft_raw"
     else
-        local _base="${T3CODE_HOME:-${HOME}/.t3}"
-        [[ -f "${_base}/userdata/statev2.sqlite" ]] && _cand="${_base}/userdata/statev2.sqlite"
+        local _ft_base=""
+        if [[ -n "${T3CODE_HOME:-}" ]]; then
+            _interstat_expand_tilde_var _ft_base "$T3CODE_HOME"
+        else
+            _ft_base="${HOME}/.t3"
+        fi
+        [[ -f "${_ft_base}/userdata/statev2.sqlite" ]] && _ft_cand="${_ft_base}/userdata/statev2.sqlite"
     fi
-    printf -v "$_out_var" '%s' "$_cand"
+    printf -v "$_ft_out" '%s' "$_ft_cand"
 }
 
-_interstat_has_beads_dir() {
-    local cwd="${1:-}"
-    if [[ "${INTERSTAT_BEADS_DIR+x}" == "x" ]]; then
-        [[ -n "$INTERSTAT_BEADS_DIR" && ( -d "$INTERSTAT_BEADS_DIR/.beads" || -d "$INTERSTAT_BEADS_DIR" ) ]]
-        return $?
-    fi
-    if [[ -n "${BEADS_DIR:-}" && ( -d "$BEADS_DIR" || -d "$BEADS_DIR/.beads" ) ]]; then
+_interstat_normalize_beads_dir_var() {
+    local _nb_out="$1" _nb_raw="${2:-}" _nb_exp="" _nb_canon="" _nb_nested=""
+    printf -v "$_nb_out" '%s' ""
+    [[ -n "$_nb_raw" ]] || return 1
+    _interstat_expand_tilde_var _nb_exp "$_nb_raw"
+    [[ -d "$_nb_exp" ]] || return 1
+    _nb_canon="$(cd -P -- "$_nb_exp" 2>/dev/null && pwd -P)" || return 1
+    if [[ "${_nb_canon##*/}" == ".beads" ]]; then
+        printf -v "$_nb_out" '%s' "$_nb_canon"
         return 0
     fi
-    local ptr="${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}/beads-dir"
-    if [[ -f "$ptr" ]]; then
-        local p=""
-        _interstat_read_first_line_var p "$ptr"
-        [[ -n "$p" && ( -d "$p" || -d "$p/.beads" ) ]] && return 0
+    if [[ -d "${_nb_canon}/.beads" ]]; then
+        _nb_nested="$(cd -P -- "${_nb_canon}/.beads" 2>/dev/null && pwd -P)" || _nb_nested="${_nb_canon}/.beads"
+        printf -v "$_nb_out" '%s' "$_nb_nested"
+        return 0
     fi
-    local d="${cwd:-$PWD}"
-    while [[ -n "$d" ]]; do
-        if [[ -d "${d}/.beads" ]] && {
-            [[ -f "${d}/.beads/metadata.json" || -f "${d}/.beads/dolt-server.port" || -f "${d}/.beads/beads.db" || -f "${d}/.beads/config.yaml" ]]
-        }; then
+    if [[ -f "${_nb_canon}/metadata.json" || -f "${_nb_canon}/dolt-server.port" || -f "${_nb_canon}/beads.db" || -f "${_nb_canon}/config.yaml" ]]; then
+        printf -v "$_nb_out" '%s' "$_nb_canon"
+        return 0
+    fi
+    return 1
+}
+
+_interstat_find_beads_dir_var() {
+    local _fb_out="$1" _fb_cwd="${2:-}" _fb_found=""
+    printf -v "$_fb_out" '%s' ""
+
+    if [[ "${INTERSTAT_BEADS_DIR+x}" == "x" ]]; then
+        [[ -n "$INTERSTAT_BEADS_DIR" ]] || return 1
+        _interstat_normalize_beads_dir_var "$_fb_out" "$INTERSTAT_BEADS_DIR"
+        return $?
+    fi
+
+    if [[ -n "${BEADS_DIR:-}" ]]; then
+        if _interstat_normalize_beads_dir_var _fb_found "$BEADS_DIR"; then
+            printf -v "$_fb_out" '%s' "$_fb_found"
             return 0
         fi
-        [[ "$d" == "/" ]] && break
-        d="${d%/*}"
-        [[ -z "$d" ]] && d="/"
+    fi
+
+    local _fb_ptr="${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}/beads-dir"
+    if [[ -f "$_fb_ptr" ]]; then
+        local _fb_p=""
+        _interstat_read_first_line_var _fb_p "$_fb_ptr"
+        if [[ -n "$_fb_p" ]] && _interstat_normalize_beads_dir_var _fb_found "$_fb_p"; then
+            printf -v "$_fb_out" '%s' "$_fb_found"
+            return 0
+        fi
+    fi
+
+    local _fb_d="" _fb_exp_cwd=""
+    if [[ -n "$_fb_cwd" ]]; then
+        _interstat_expand_tilde_var _fb_exp_cwd "$_fb_cwd"
+        [[ -d "$_fb_exp_cwd" ]] || return 1
+        _fb_d="$(cd -P -- "$_fb_exp_cwd" 2>/dev/null && pwd -P)" || return 1
+    else
+        _fb_d="$(cd -P -- "$PWD" 2>/dev/null && pwd -P)" || return 1
+    fi
+
+    [[ "$_fb_d" == /* ]] || return 1
+    local _fb_next="" _fb_cand=""
+    while [[ -n "$_fb_d" ]]; do
+        if [[ -d "${_fb_d}/.beads" ]] && {
+            [[ -e "${_fb_d}/.beads/metadata.json" || -e "${_fb_d}/.beads/dolt-server.port" || -e "${_fb_d}/.beads/beads.db" || -e "${_fb_d}/.beads/config.yaml" ]]
+        }; then
+            _fb_cand="$(cd -P -- "${_fb_d}/.beads" 2>/dev/null && pwd -P)" || _fb_cand="${_fb_d}/.beads"
+            printf -v "$_fb_out" '%s' "$_fb_cand"
+            return 0
+        fi
+        [[ "$_fb_d" == "/" ]] && break
+        _fb_next="${_fb_d%/*}"
+        [[ -z "$_fb_next" ]] && _fb_next="/"
+        [[ "$_fb_next" == "$_fb_d" ]] && break
+        _fb_d="$_fb_next"
     done
     return 1
 }
 
-_interstat_write_session_cache() {
-    local cache_file="$1" bead_id="$2" phase="$3" warning="$4" ttl="$5"
-    local now=0 expires tmp_file cache_parent
-    _interstat_now_var now
-    expires=$((now + ttl))
-    cache_parent="${cache_file%/*}"
-    [[ -d "$cache_parent" ]] || mkdir -p "$cache_parent" >/dev/null 2>&1 || return 0
-    tmp_file="${cache_file}.tmp.$$"
-    {
-        printf 'expires_at=%s\nbead_id=%s\nphase=%s\nwarning=%s\n' \
-            "$expires" "$bead_id" "$phase" "$warning"
-    } > "$tmp_file" 2>/dev/null && mv -f "$tmp_file" "$cache_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null || true
+_interstat_tracker_key_var() {
+    local _tk_out="$1" _tk_tracker="$2" _tk_hash=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        _tk_hash="$(printf '%s' "$_tk_tracker" | sha256sum 2>/dev/null)"
+        _tk_hash="${_tk_hash%% *}"
+    elif command -v shasum >/dev/null 2>&1; then
+        _tk_hash="$(printf '%s' "$_tk_tracker" | shasum -a 256 2>/dev/null)"
+        _tk_hash="${_tk_hash%% *}"
+    elif command -v python3 >/dev/null 2>&1; then
+        _tk_hash="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest())' "$_tk_tracker" 2>/dev/null)"
+    fi
+    printf -v "$_tk_out" '%s' "${_tk_hash:0:32}"
 }
 
-_interstat_spawn_claims_refresh() {
-    local cache_dir="$1" cwd="${2:-}"
-    local stamp="${cache_dir}/.refresh.stamp"
-    local now=0 last_ts=0
-    _interstat_now_var now
-    if [[ -f "$stamp" ]]; then
-        IFS= read -r last_ts < "$stamp" 2>/dev/null || true
-        [[ "$last_ts" =~ ^[0-9]+$ ]] || last_ts=0
-        if (( now - last_ts < 10 )); then
+_interstat_parse_nonneg_int_var() {
+    local _pn_out="$1" _pn_val="${2:-}" _pn_def="$3"
+    if [[ "$_pn_val" =~ ^[0-9]+$ ]]; then
+        printf -v "$_pn_out" '%s' "$_pn_val"
+    else
+        printf -v "$_pn_out" '%s' "$_pn_def"
+    fi
+}
+
+_interstat_read_snapshot_header() {
+    local _file="$1" _expected_tracker="$2"
+    _IS_SNAP_VALID=0
+    _IS_SNAP_UPDATED=0
+    _IS_SNAP_STATUS=""
+    [[ -f "$_file" ]] || return 1
+
+    local _hdr1="" _hdr2=""
+    {
+        IFS= read -r _hdr1 || true
+        IFS= read -r _hdr2 || true
+    } < "$_file" 2>/dev/null || return 1
+
+    [[ "$_hdr1" == \#* ]] || return 1
+    [[ "$_hdr2" == "# tracker=${_expected_tracker}" ]] || return 1
+
+    local _tok _upd=0 _st=""
+    for _tok in ${_hdr1#\#}; do
+        case "$_tok" in
+            updated_at=*) _upd="${_tok#updated_at=}" ;;
+            status=*) _st="${_tok#status=}" ;;
+        esac
+    done
+    [[ "$_upd" =~ ^[0-9]+$ ]] || return 1
+    (( _upd > 0 )) || return 1
+    [[ "$_st" == "ok" || "$_st" == "bd_error" ]] || return 1
+
+    _IS_SNAP_VALID=1
+    _IS_SNAP_UPDATED="$_upd"
+    _IS_SNAP_STATUS="$_st"
+    return 0
+}
+
+_interstat_snapshot_fresh_under_lock() {
+    local _claims_tsv="$1" _beads_dir="$2" _attempt_file="$3" _refresh_ttl="$4" _err_retry_ttl="$5"
+    local _now=0 _age=0 _last_attempt=0
+    _interstat_now_var _now
+
+    if _interstat_read_snapshot_header "$_claims_tsv" "$_beads_dir"; then
+        _age=$((_now - _IS_SNAP_UPDATED))
+        if [[ "$_IS_SNAP_STATUS" == "ok" ]] && (( _age >= -60 && _age < _refresh_ttl )); then
+            return 0
+        fi
+        if [[ "$_IS_SNAP_STATUS" == "bd_error" ]] && (( _age >= -60 && _age < _err_retry_ttl )); then
             return 0
         fi
     fi
-    [[ -d "$cache_dir" ]] || mkdir -p "$cache_dir" >/dev/null 2>&1 || return 0
-    printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
-    local resolver="${_IS_RESOLVE_LIB_DIR}/../scripts/resolve_bead.py"
-    if [[ -f "$resolver" ]] && command -v python3 >/dev/null 2>&1; then
-        python3 "$resolver" --refresh-claims ${cwd:+--cwd "$cwd"} </dev/null >/dev/null 2>&1 &
+
+    if [[ -f "$_attempt_file" ]]; then
+        IFS= read -r _last_attempt < "$_attempt_file" 2>/dev/null || true
+        if [[ "$_last_attempt" =~ ^[0-9]+$ ]] && (( _last_attempt > 0 )); then
+            _age=$((_now - _last_attempt))
+            if (( _age >= 0 && _age < _err_retry_ttl )); then
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+_interstat_refresh_claims() {
+    local _cache_dir="$1" _beads_dir="$2" _tracker_key="$3" _refresh_ttl="$4" _err_retry_ttl="$5" _sync="${6:-0}"
+    local _resolver="${_IS_RESOLVE_LIB_DIR}/../scripts/resolve_bead.py"
+    [[ -f "$_resolver" ]] && command -v python3 >/dev/null 2>&1 || return 0
+    [[ -d "$_cache_dir" ]] || mkdir -p "$_cache_dir" >/dev/null 2>&1 || return 0
+
+    local _claims_tsv="${_cache_dir}/beads-claims-${_tracker_key}.tsv"
+    local _lock_file="${_cache_dir}/beads-claims-${_tracker_key}.lock"
+    local _attempt_file="${_cache_dir}/beads-claims-${_tracker_key}.attempt"
+
+    if command -v flock >/dev/null 2>&1; then
+        if [[ "$_sync" == "1" ]]; then
+            (
+                exec 9>>"$_lock_file" 2>/dev/null || exit 0
+                flock -n 9 2>/dev/null || exit 0
+                if _interstat_snapshot_fresh_under_lock "$_claims_tsv" "$_beads_dir" "$_attempt_file" "$_refresh_ttl" "$_err_retry_ttl"; then
+                    exit 0
+                fi
+                exec python3 "$_resolver" --refresh-if-stale --beads-dir "$_beads_dir" --lock-held
+            ) </dev/null >/dev/null 2>&1 || true
+        else
+            (
+                exec 3>&- 2>/dev/null || true
+                exec 9>>"$_lock_file" 2>/dev/null || exit 0
+                flock -n 9 2>/dev/null || exit 0
+                if _interstat_snapshot_fresh_under_lock "$_claims_tsv" "$_beads_dir" "$_attempt_file" "$_refresh_ttl" "$_err_retry_ttl"; then
+                    exit 0
+                fi
+                exec python3 "$_resolver" --refresh-if-stale --beads-dir "$_beads_dir" --lock-held
+            ) </dev/null >/dev/null 2>&1 &
+        fi
+    else
+        # Fallback when flock CLI is unavailable (e.g., macOS): resolve_bead.py enforces fcntl.flock.
+        if [[ "$_sync" == "1" ]]; then
+            python3 "$_resolver" --refresh-if-stale --beads-dir "$_beads_dir" </dev/null >/dev/null 2>&1 || true
+        else
+            (
+                exec 3>&- 2>/dev/null || true
+                exec python3 "$_resolver" --refresh-if-stale --beads-dir "$_beads_dir"
+            ) </dev/null >/dev/null 2>&1 &
+        fi
     fi
 }
 
+interstat_warm_claims_cache() {
+    local _cwd="${1:-}" _sync="${2:-0}"
+    local _data_dir="${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}"
+    local _cache_dir="${INTERSTAT_CACHE_DIR:-${_data_dir}/cache}"
+    local _beads_dir="" _tkey=""
+    _interstat_find_beads_dir_var _beads_dir "$_cwd" || return 0
+    _interstat_tracker_key_var _tkey "$_beads_dir"
+    [[ -n "$_tkey" ]] || return 0
+
+    local _stale_max=600 _beads_ttl=60 _refresh_ttl=60 _err_retry_ttl=10
+    _interstat_parse_nonneg_int_var _stale_max "${INTERSTAT_BEADS_STALE_MAX:-}" 600
+    _interstat_parse_nonneg_int_var _beads_ttl "${INTERSTAT_BEADS_CACHE_TTL:-}" 60
+    _refresh_ttl="$_beads_ttl"
+    (( _refresh_ttl > _stale_max )) && _refresh_ttl="$_stale_max"
+    _err_retry_ttl="$_refresh_ttl"
+    (( _err_retry_ttl > 10 )) && _err_retry_ttl=10
+
+    _interstat_refresh_claims "$_cache_dir" "$_beads_dir" "$_tkey" "$_refresh_ttl" "$_err_retry_ttl" "$_sync"
+}
+
 _interstat_resolve_phase_var() {
-    local _out_var="$1" _bid="$2" _cached="${3:-}" _tmp_dir="${INTERSTAT_TMP_DIR:-/tmp}"
-    if [[ -z "$_bid" || "$_bid" == "ambiguous" ]]; then
-        printf -v "$_out_var" '%s' ""
+    local _rp_out="$1" _rp_bid="$2" _rp_cached="${3:-}" _rp_allow_env="${4:-0}" _rp_tmp_dir="${INTERSTAT_TMP_DIR:-/tmp}"
+    if [[ -z "$_rp_bid" || "$_rp_bid" == "ambiguous" ]]; then
+        printf -v "$_rp_out" '%s' ""
         return 0
     fi
-    local _p=""
-    _interstat_read_first_line_var _p "${_tmp_dir}/interstat-phase-${_bid}"
-    if [[ -n "$_p" ]]; then
-        printf -v "$_out_var" '%s' "$_p"
+    local _rp_p=""
+    if _interstat_valid_bead_file_token "$_rp_bid"; then
+        _interstat_read_first_line_var _rp_p "${_rp_tmp_dir}/interstat-phase-${_rp_bid}"
+        if [[ -n "$_rp_p" ]]; then
+            printf -v "$_rp_out" '%s' "$_rp_p"
+            return 0
+        fi
+    fi
+    if [[ "$_rp_allow_env" == "1" && -n "${CLAVAIN_PHASE:-}" ]]; then
+        printf -v "$_rp_out" '%s' "$CLAVAIN_PHASE"
         return 0
     fi
-    if [[ -n "${CLAVAIN_PHASE:-}" ]]; then
-        printf -v "$_out_var" '%s' "$CLAVAIN_PHASE"
-        return 0
-    fi
-    printf -v "$_out_var" '%s' "$_cached"
+    printf -v "$_rp_out" '%s' "$_rp_cached"
 }
 
 interstat_resolve_bead() {
@@ -149,235 +355,163 @@ interstat_resolve_bead() {
     local tmp_dir="${INTERSTAT_TMP_DIR:-/tmp}"
     local data_dir="${INTERSTAT_DATA_DIR:-${HOME}/.claude/interstat}"
     local cache_dir="${INTERSTAT_CACHE_DIR:-${data_dir}/cache}"
-    local beads_ttl="${INTERSTAT_BEADS_CACHE_TTL:-60}"
-    local session_ttl="${INTERSTAT_SESSION_CACHE_TTL:-60}"
-    local missing_ttl="${INTERSTAT_MISSING_CACHE_TTL:-15}"
-    local stale_max="${INTERSTAT_BEADS_STALE_MAX:-600}"
+
+    local stale_max=600 beads_ttl=60 refresh_ttl=60 err_retry_ttl=10
+    _interstat_parse_nonneg_int_var stale_max "${INTERSTAT_BEADS_STALE_MAX:-}" 600
+    _interstat_parse_nonneg_int_var beads_ttl "${INTERSTAT_BEADS_CACHE_TTL:-}" 60
+    refresh_ttl="$beads_ttl"
+    (( refresh_ttl > stale_max )) && refresh_ttl="$stale_max"
+    err_retry_ttl="$refresh_ttl"
+    (( err_retry_ttl > 10 )) && err_retry_ttl=10
 
     # 1. Explicit session-scoped file override (Clavain / manual set-bead-context.sh)
-    local explicit_bead=""
-    _interstat_read_first_line_var explicit_bead "${tmp_dir}/interstat-bead-${session_id}"
-    if [[ -n "$explicit_bead" ]]; then
-        INTERSTAT_RESOLVED_BEAD_ID="$explicit_bead"
-        _interstat_resolve_phase_var INTERSTAT_RESOLVED_PHASE "$explicit_bead" ""
-        return 0
+    if _interstat_valid_session_file_token "$session_id"; then
+        local explicit_bead=""
+        _interstat_read_first_line_var explicit_bead "${tmp_dir}/interstat-bead-${session_id}"
+        if [[ -n "$explicit_bead" ]]; then
+            local _allow_env=0
+            [[ -n "${CLAVAIN_BEAD_ID:-}" && "$CLAVAIN_BEAD_ID" == "$explicit_bead" ]] && _allow_env=1
+            INTERSTAT_RESOLVED_BEAD_ID="$explicit_bead"
+            _interstat_resolve_phase_var INTERSTAT_RESOLVED_PHASE "$explicit_bead" "" "$_allow_env"
+            return 0
+        fi
     fi
 
     # 2. Explicit env override
     if [[ -n "${CLAVAIN_BEAD_ID:-}" ]]; then
         INTERSTAT_RESOLVED_BEAD_ID="$CLAVAIN_BEAD_ID"
-        _interstat_resolve_phase_var INTERSTAT_RESOLVED_PHASE "$CLAVAIN_BEAD_ID" ""
+        _interstat_resolve_phase_var INTERSTAT_RESOLVED_PHASE "$CLAVAIN_BEAD_ID" "" 1
         return 0
     fi
 
-    # 3. Pure-bash per-session cache hit (<1 ms, zero subprocess forks)
-    local safe_sid="${session_id//[^a-zA-Z0-9._-]/_}"
-    local cache_file="${cache_dir}/session-${safe_sid}.cache"
-    local now=0
+    # 3. Canonical tracker discovery
+    local beads_dir="" tracker_key=""
+    if ! _interstat_find_beads_dir_var beads_dir "$cwd"; then
+        INTERSTAT_RESOLVED_WARNING="missing_no_beads_dir"
+        return 0
+    fi
+    _interstat_tracker_key_var tracker_key "$beads_dir"
+    if [[ -z "$tracker_key" ]]; then
+        INTERSTAT_RESOLVED_WARNING="missing_cache_warming"
+        return 0
+    fi
+
+    # 4. Tracker-scoped snapshot + shared max age + serialized refresh
+    local claims_tsv="${cache_dir}/beads-claims-${tracker_key}.tsv"
+    local now=0 age=0 needs_refresh=0
     _interstat_now_var now
 
-    if [[ "${INTERSTAT_RESOLVE_SYNC:-0}" != "1" && -f "$cache_file" ]]; then
-        local c_exp=0 c_bead="" c_phase="" c_warn="" k v
-        while IFS='=' read -r k v; do
-            case "$k" in
-                expires_at) c_exp="$v" ;;
-                bead_id) c_bead="$v" ;;
-                phase) c_phase="$v" ;;
-                warning) c_warn="$v" ;;
-            esac
-        done < "$cache_file" 2>/dev/null || true
-
-        if [[ "$c_exp" =~ ^[0-9]+$ ]] && (( now < c_exp )); then
-            INTERSTAT_RESOLVED_BEAD_ID="$c_bead"
-            _interstat_resolve_phase_var INTERSTAT_RESOLVED_PHASE "$c_bead" "$c_phase"
-            INTERSTAT_RESOLVED_WARNING="$c_warn"
-            return 0
-        fi
-    fi
-
-    # 4. Synchronous Python path (SessionStart / explicit sync mode)
-    if [[ "${INTERSTAT_RESOLVE_SYNC:-0}" == "1" ]]; then
-        local resolver="${_IS_RESOLVE_LIB_DIR}/../scripts/resolve_bead.py"
-        if [[ -f "$resolver" ]] && command -v python3 >/dev/null 2>&1; then
-            local env_out
-            env_out="$(python3 "$resolver" --session "$session_id" ${cwd:+--cwd "$cwd"} --refresh-if-stale --format env 2>/dev/null || true)"
-            if [[ -n "$env_out" ]]; then
-                eval "$env_out"
-                return 0
-            fi
-        fi
-    fi
-
-    # 5. Fast non-blocking path: read shared beads-claims.tsv + single ro sqlite3 CTE
-    local claims_tsv="${cache_dir}/beads-claims.tsv"
-    local claims_updated=0 claims_status="" header=""
-
-    if [[ -f "$claims_tsv" ]]; then
-        IFS= read -r header < "$claims_tsv" 2>/dev/null || true
-        local tok
-        for tok in ${header#\#}; do
-            case "$tok" in
-                updated_at=*) claims_updated="${tok#updated_at=}" ;;
-                status=*) claims_status="${tok#status=}" ;;
-            esac
-        done
-        [[ "$claims_updated" =~ ^[0-9]+$ ]] || claims_updated=0
-        if (( now - claims_updated >= beads_ttl )); then
-            _interstat_spawn_claims_refresh "$cache_dir" "$cwd"
+    if _interstat_read_snapshot_header "$claims_tsv" "$beads_dir"; then
+        age=$((now - _IS_SNAP_UPDATED))
+        if (( age < -60 )); then
+            needs_refresh=1
+        elif [[ "$_IS_SNAP_STATUS" == "ok" ]] && (( age >= refresh_ttl )); then
+            needs_refresh=1
+        elif [[ "$_IS_SNAP_STATUS" == "bd_error" ]] && (( age >= err_retry_ttl )); then
+            needs_refresh=1
         fi
     else
-        if ! _interstat_has_beads_dir "$cwd"; then
-            INTERSTAT_RESOLVED_WARNING="missing_no_beads_dir"
-            _interstat_write_session_cache "$cache_file" "" "" "$INTERSTAT_RESOLVED_WARNING" "$missing_ttl"
-            return 0
+        needs_refresh=1
+    fi
+
+    if [[ "${INTERSTAT_RESOLVE_SYNC:-0}" == "1" ]]; then
+        if (( needs_refresh )); then
+            _interstat_refresh_claims "$cache_dir" "$beads_dir" "$tracker_key" "$refresh_ttl" "$err_retry_ttl" 1
+            _interstat_now_var now
+            _interstat_read_snapshot_header "$claims_tsv" "$beads_dir" || true
         fi
-        _interstat_spawn_claims_refresh "$cache_dir" "$cwd"
+    elif (( needs_refresh )); then
+        _interstat_refresh_claims "$cache_dir" "$beads_dir" "$tracker_key" "$refresh_ttl" "$err_retry_ttl" 0
+    fi
+
+    if (( _IS_SNAP_VALID == 0 )); then
         INTERSTAT_RESOLVED_WARNING="missing_cache_warming"
-        _interstat_write_session_cache "$cache_file" "" "" "$INTERSTAT_RESOLVED_WARNING" 2
+        return 0
+    fi
+    if [[ "$_IS_SNAP_STATUS" == "bd_error" ]]; then
+        INTERSTAT_RESOLVED_WARNING="missing_bd_unavailable"
+        return 0
+    fi
+    age=$((now - _IS_SNAP_UPDATED))
+    if [[ "$_IS_SNAP_STATUS" != "ok" ]] || (( age > stale_max || age < -60 )); then
+        INTERSTAT_RESOLVED_WARNING="missing_claims_stale"
         return 0
     fi
 
-    if [[ "$claims_status" == "no_beads_dir" ]]; then
-        INTERSTAT_RESOLVED_WARNING="missing_no_beads_dir"
-        _interstat_write_session_cache "$cache_file" "" "" "$INTERSTAT_RESOLVED_WARNING" "$missing_ttl"
-        return 0
-    fi
-
-    if (( now - claims_updated > stale_max )); then
-        INTERSTAT_RESOLVED_WARNING="missing_cache_warming"
-        _interstat_write_session_cache "$cache_file" "" "" "$INTERSTAT_RESOLVED_WARNING" 2
-        return 0
-    fi
-
-    # Resolve session_id -> T3 thread_id -> parent chain via single read-only sqlite3 CTE
+    # 5. Direct T3 thread lookup (no parent claim inheritance; reject conflicting mappings)
     local t3_db="" env_tid="${T3CODE_THREAD_ID:-}"
     _interstat_find_t3_db_var t3_db
-    local -a chain=()
+    local -a matched_tids=()
 
     if [[ -n "$t3_db" ]] && command -v sqlite3 >/dev/null 2>&1; then
         local esc_sid="${session_id//\'/\'\'}"
-        local esc_env="${env_tid//\'/\'\'}"
         local uri_esc="" uri_db line
         _interstat_uri_esc_var uri_esc "$t3_db"
         uri_db="file:${uri_esc}?mode=ro"
         while IFS= read -r line; do
-            [[ -n "$line" ]] && chain+=("$line")
+            [[ -n "$line" ]] && matched_tids+=("$line")
         done < <(sqlite3 "$uri_db" <<SQL 2>/dev/null || true
 .timeout 1000
-WITH RECURSIVE
-seed(tid) AS (
-  SELECT thread_id FROM (
-    SELECT thread_id, 1 AS prio, updated_at
-    FROM orchestration_v2_projection_provider_threads
-    WHERE thread_id IS NOT NULL
-      AND (
-        json_extract(payload_json, '\$.nativeThreadRef.nativeId') = '${esc_sid}'
-        OR json_extract(payload_json, '\$.nativeThreadId') = '${esc_sid}'
-      )
-    UNION ALL
-    SELECT '${esc_env}', 2 AS prio, ''
-    WHERE '${esc_env}' != ''
+SELECT DISTINCT TRIM(thread_id)
+FROM orchestration_v2_projection_provider_threads
+WHERE thread_id IS NOT NULL
+  AND TRIM(thread_id) != ''
+  AND json_valid(payload_json)
+  AND (
+    json_extract(payload_json, '\$.nativeThreadRef.nativeId') = '${esc_sid}'
+    OR json_extract(payload_json, '\$.nativeThreadId') = '${esc_sid}'
   )
-  ORDER BY prio ASC, updated_at DESC
-  LIMIT 1
-),
-chain(tid, depth, seen) AS (
-  SELECT tid, 0, '|' || tid || '|' FROM seed
-  UNION ALL
-  SELECT
-    COALESCE(
-      (SELECT s.thread_id FROM orchestration_v2_projection_subagents s
-       WHERE s.child_thread_id = chain.tid AND s.thread_id IS NOT NULL LIMIT 1),
-      (SELECT json_extract(t.payload_json, '\$.lineage.parentThreadId')
-       FROM orchestration_v2_projection_threads t
-       WHERE t.thread_id = chain.tid LIMIT 1)
-    ),
-    chain.depth + 1,
-    chain.seen || COALESCE(
-      (SELECT s.thread_id FROM orchestration_v2_projection_subagents s
-       WHERE s.child_thread_id = chain.tid AND s.thread_id IS NOT NULL LIMIT 1),
-      (SELECT json_extract(t.payload_json, '\$.lineage.parentThreadId')
-       FROM orchestration_v2_projection_threads t
-       WHERE t.thread_id = chain.tid LIMIT 1)
-    ) || '|'
-  FROM chain
-  WHERE chain.depth < 10
-    AND COALESCE(
-      (SELECT s.thread_id FROM orchestration_v2_projection_subagents s
-       WHERE s.child_thread_id = chain.tid AND s.thread_id IS NOT NULL LIMIT 1),
-      (SELECT json_extract(t.payload_json, '\$.lineage.parentThreadId')
-       FROM orchestration_v2_projection_threads t
-       WHERE t.thread_id = chain.tid LIMIT 1)
-    ) IS NOT NULL
-    AND COALESCE(
-      (SELECT s.thread_id FROM orchestration_v2_projection_subagents s
-       WHERE s.child_thread_id = chain.tid AND s.thread_id IS NOT NULL LIMIT 1),
-      (SELECT json_extract(t.payload_json, '\$.lineage.parentThreadId')
-       FROM orchestration_v2_projection_threads t
-       WHERE t.thread_id = chain.tid LIMIT 1)
-    ) != ''
-    AND instr(chain.seen, '|' || COALESCE(
-      (SELECT s.thread_id FROM orchestration_v2_projection_subagents s
-       WHERE s.child_thread_id = chain.tid AND s.thread_id IS NOT NULL LIMIT 1),
-      (SELECT json_extract(t.payload_json, '\$.lineage.parentThreadId')
-       FROM orchestration_v2_projection_threads t
-       WHERE t.thread_id = chain.tid LIMIT 1)
-    ) || '|') = 0
-)
-SELECT tid FROM chain ORDER BY depth;
+LIMIT 2;
 SQL
         )
-    elif [[ -n "$env_tid" ]]; then
-        chain+=("$env_tid")
     fi
 
-    if (( ${#chain[@]} == 0 )); then
+    local tid=""
+    if (( ${#matched_tids[@]} > 1 )); then
+        INTERSTAT_RESOLVED_BEAD_ID="ambiguous"
+        INTERSTAT_RESOLVED_PHASE=""
+        INTERSTAT_RESOLVED_WARNING="ambiguous_thread_mapping"
+        return 0
+    elif (( ${#matched_tids[@]} == 1 )); then
+        tid="${matched_tids[0]}"
+    elif [[ -n "$env_tid" ]]; then
+        tid="$env_tid"
+    else
         INTERSTAT_RESOLVED_WARNING="missing_no_thread"
-        _interstat_write_session_cache "$cache_file" "" "" "$INTERSTAT_RESOLVED_WARNING" "$missing_ttl"
         return 0
     fi
 
-    # Walk thread chain child -> parent against beads-claims.tsv in pure bash
-    local tid col_a col_b col_p
-    for tid in "${chain[@]}"; do
-        local first_bid="" first_phase="" count=0 seen_bids="|"
-        while IFS=$'\t' read -r col_a col_b col_p; do
-            [[ -z "$col_a" || "$col_a" == \#* ]] && continue
-            if [[ "$col_a" == "$tid" && -n "$col_b" ]]; then
-                if [[ "$seen_bids" != *"|${col_b}|"* ]]; then
-                    seen_bids="${seen_bids}${col_b}|"
-                    count=$((count + 1))
-                    if (( count == 1 )); then
-                        first_bid="$col_b"
-                        first_phase="$col_p"
-                    else
-                        break
-                    fi
+    # 6. Direct Beads claim lookup against tracker-scoped snapshot in pure bash
+    local col_a col_b col_p first_bid="" first_phase="" count=0 seen_bids="|"
+    while IFS=$'\t' read -r col_a col_b col_p; do
+        [[ -z "$col_a" || "$col_a" == \#* ]] && continue
+        if [[ "$col_a" == "$tid" && -n "$col_b" ]]; then
+            if [[ "$seen_bids" != *"|${col_b}|"* ]]; then
+                seen_bids="${seen_bids}${col_b}|"
+                count=$((count + 1))
+                if (( count == 1 )); then
+                    first_bid="$col_b"
+                    first_phase="$col_p"
+                else
+                    break
                 fi
             fi
-        done < "$claims_tsv" 2>/dev/null || true
-
-        if (( count == 1 )); then
-            INTERSTAT_RESOLVED_BEAD_ID="$first_bid"
-            _interstat_resolve_phase_var INTERSTAT_RESOLVED_PHASE "$first_bid" "$first_phase"
-            INTERSTAT_RESOLVED_WARNING=""
-            _interstat_write_session_cache "$cache_file" "$INTERSTAT_RESOLVED_BEAD_ID" "$INTERSTAT_RESOLVED_PHASE" "" "$session_ttl"
-            return 0
-        elif (( count > 1 )); then
-            INTERSTAT_RESOLVED_BEAD_ID="ambiguous"
-            INTERSTAT_RESOLVED_PHASE=""
-            INTERSTAT_RESOLVED_WARNING="ambiguous_multiple_claims"
-            _interstat_write_session_cache "$cache_file" "ambiguous" "" "$INTERSTAT_RESOLVED_WARNING" "$session_ttl"
-            return 0
         fi
-    done
+    done < "$claims_tsv" 2>/dev/null || true
 
-    if [[ "$claims_status" == "bd_error" ]]; then
-        INTERSTAT_RESOLVED_WARNING="missing_bd_unavailable"
-    else
-        INTERSTAT_RESOLVED_WARNING="missing_no_claim"
+    if (( count == 1 )); then
+        INTERSTAT_RESOLVED_BEAD_ID="$first_bid"
+        _interstat_resolve_phase_var INTERSTAT_RESOLVED_PHASE "$first_bid" "$first_phase" 0
+        INTERSTAT_RESOLVED_WARNING=""
+        return 0
+    elif (( count > 1 )); then
+        INTERSTAT_RESOLVED_BEAD_ID="ambiguous"
+        INTERSTAT_RESOLVED_PHASE=""
+        INTERSTAT_RESOLVED_WARNING="ambiguous_multiple_claims"
+        return 0
     fi
-    _interstat_write_session_cache "$cache_file" "" "" "$INTERSTAT_RESOLVED_WARNING" "$missing_ttl"
+
+    INTERSTAT_RESOLVED_WARNING="missing_no_claim"
     return 0
 }
 
