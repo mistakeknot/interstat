@@ -599,5 +599,14 @@ def test_cost_query_prices_sol_cache_and_labels_unknown_models(tmp_path, unknown
     ranking = json.loads(effectiveness.stdout)[0]
     assert ranking["avg_cost_usd"] is None
     assert ranking["total_cost_usd"] is None
+
+    # The plugin was renamed: runs under the new name are ranked too.
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE agent_runs SET agent_name = 'pollard:reviewer'")
+    renamed = subprocess.run(
+        ["bash", str(script), "effectiveness"],
+        check=True, capture_output=True, text=True, env=env,
+    )
+    assert json.loads(renamed.stdout)[0]["agent_name"] == "pollard:reviewer"
     assert ranking["unpriced_runs"] == 1
     assert ranking["pricing_status"] == "incomplete"

@@ -768,7 +768,7 @@ case "$mode" in
                         ELSE NULL
                     END AS run_cost
                 FROM agent_runs
-                WHERE agent_name LIKE 'interflux:%' AND total_tokens > 0 ${extra}
+                WHERE (agent_name LIKE 'pollard:%' OR agent_name LIKE 'interflux:%') AND total_tokens > 0 ${extra}
             )
             SELECT
                 agent_name,
