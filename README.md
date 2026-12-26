@@ -24,6 +24,11 @@ Then install the plugin:
 
 ## Usage
 
+To find expensive recurring checks and see which measurements are missing,
+run `python3 operations/operations.py snapshot.json`. The [offline inventory
+reader](operations/README.md) accepts an explicit snapshot without loading
+session history. Add `--json` for all CI rows.
+
 Generate a token efficiency report:
 
 ```
