@@ -79,3 +79,33 @@ or observed Fast/Flex charges. Per-request contexts above 272K use the full-requ
 input/cache and output multipliers. Unknown model pricing is reported as
 unpriced, with an incomplete total and a separate known-cost subtotal; it is
 never silently charged at an Anthropic default rate.
+
+## Per-item work cost (new work only)
+
+`python3 scripts/work_cost.py --since 2026-12-27 [--until ...] [--roots DIR ...] [--neon-usage FILE --t3-state FILE] [--json] [--item ID]`
+produces a read-only per-work-item token and API-equivalent cost report by streaming
+Claude Code and Codex JSONL session logs, plus optional Neon turn usage and T3 state
+SQLite databases opened strictly read-only (`mode=ro`) via `scripts/neon_turns.py`.
+
+What it covers:
+- New work from `2026-12-27` onward (`--since` refuses earlier dates).
+- Default roots `~/.claude`, `~/.codex`, plus `$CLAUDE_CONFIG_DIR` and `$CODEX_HOME`
+  if set (all roots read are printed with file and token counts; empty or missing
+  explicit roots error). With `--t3-state`, checks that every Claude/Codex session
+  with a T3 turn in the window has a local log and exits 1 unless `--allow-missing-logs`
+  is passed; without `--t3-state`, line 1 states that log coverage was not checked.
+- Per-turn attribution (launch line, fixed task forms, tracker write commands, 5-minute
+  same-session follow-up, and recorded parent links shown separately as `via parent`).
+- Per-provider linked/unlinked shares, per-provider and overall totals checks, window
+  unlinked share alongside every cost, verified list-price equivalents for exact model
+  names (`gemini-4-neon`, `gpt-6.3-astra` with per-request 272K long-context rates),
+  and explicit diagnostics for unreadable lines, missing usage, incomplete turns, and
+  unpriced models.
+
+What it does not cover:
+- History before `2026-12-27`, hooks, background jobs, or `metrics.db` (never opened).
+- Other providers and other machines (reported on line 1 as unknown unless a caller
+  supplies `--uncovered-tokens N --uncovered-label TEXT`, which is labeled as supplied
+  and never enters item costs or totals checks).
+- Models without an exact or known price: their tokens are shown, their cost is
+  `"unknown"` (never 0), and overall cost is marked incomplete.

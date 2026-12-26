@@ -69,3 +69,21 @@ For session search, timeline, context, and export: use `/intersearch:session-sea
 - Exact pricing column: `api_equivalent_cost_usd REAL` (schema v6), computed per response before aggregation so conditional long-context pricing remains correct
 - Transcript identity and pricing caveats: `source_path TEXT` uniquely keys parsed transcript rows and `pricing_unknowns TEXT` records a JSON array (schema v7)
 - Per-transcript/model/day usage: `agent_run_usage` stores token totals, request counts, explicit 1h cache writes, and API-equivalent cost while reports retain legacy `agent_runs` rows without breakdowns (schema v7)
+
+## Per-Item Work Cost (`scripts/work_cost.py`)
+
+`python3 scripts/work_cost.py --since 2026-12-27 [--until ...] [--roots DIR ...] [--neon-usage FILE --t3-state FILE] [--json] [--item ID]`
+is a read-only report for new work only. It streams Claude Code and Codex logs (and
+optionally reads Neon `neon_turn_usage` and T3 state databases in `mode=ro` via
+`scripts/neon_turns.py`) without hooks, schema changes, or opening `metrics.db`.
+
+- **Covers:** Default roots (`~/.claude`, `~/.codex`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`)
+  reported with file/token counts, T3 session log-coverage check (`--allow-missing-logs` to
+  bypass exit 1), turn-level attribution (launch line, fixed forms, `bd` write commands,
+  5-minute follow-ups, recorded parent links marked `via parent`), per-provider shares
+  and conservation checks, window unlinked share alongside every cost, verified exact-name
+  list prices (`gemini-4-neon`, `gpt-6.3-astra`), and diagnostics for malformed/cut-off
+  lines, missing usage, running/incomplete turns, and unpriced models.
+- **Does not cover:** Pre-`2026-12-27` history, `metrics.db`, other providers or other
+  machines (reported as unknown unless supplied via `--uncovered-tokens`), or fabricated
+  prices for unpriced models (tokens shown, cost `"unknown"`).
