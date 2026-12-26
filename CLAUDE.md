@@ -69,3 +69,23 @@ For session search, timeline, context, and export: use `/intersearch:session-sea
 - Exact pricing column: `api_equivalent_cost_usd REAL` (schema v6), computed per response before aggregation so conditional long-context pricing remains correct
 - Transcript identity and pricing caveats: `source_path TEXT` uniquely keys parsed transcript rows and `pricing_unknowns TEXT` records a JSON array (schema v7)
 - Per-transcript/model/day usage: `agent_run_usage` stores token totals, request counts, explicit 1h cache writes, and API-equivalent cost while reports retain legacy `agent_runs` rows without breakdowns (schema v7)
+
+## Per-Item Work Cost (`scripts/work_cost.py`)
+
+`python3 scripts/work_cost.py --since 2026-12-27 [--until ...] [--roots DIR ...] [--neon-usage FILE --t3-state FILE] [--json] [--item ID]`
+is a read-only report for new work only. It streams Claude Code and Codex logs (and
+optionally reads Neon `neon_turn_usage` and T3 state databases in `mode=ro` via
+`scripts/neon_turns.py`) without hooks, schema changes, or opening `metrics.db`.
+
+- **Covers:** Default roots (`~/.claude`, `~/.codex`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`)
+  reported with file/token counts, unified `gaps` list (`--allow-gaps` to bypass exit 1 on
+  missing-usage gaps), T3 span-based log-coverage check, turn-level attribution (launch line,
+  top-of-message `bead=ID`, `bd update|close|comments add ID`, same-session 5-minute
+  follow-ups, recorded parent turns marked `via parent`, same-session launch-line sticky
+  later turns), per-provider shares and conservation checks, window unlinked share alongside
+  every item and provider cost, and exact/dated list prices (`claude-opus-5-6`,
+  `claude-sonnet-5-6`, `gemini-4-neon`, `gpt-6.3-astra`). SQLite inputs open `mode=ro`
+  (SQLite may create `-wal`/`-shm` beside a closed DB; data is never written).
+- **Does not cover:** Pre-`2026-12-27` history, `metrics.db`, other providers or other
+  machines (reported as unknown unless supplied via `--uncovered-tokens`), or fabricated
+  prices for unpriced models (tokens shown, cost `"unknown"`).

@@ -32,6 +32,36 @@ def test_sonnet_5_and_opus_5_have_own_rows():
     assert cost.get_pricing("claude-opus-5")["output"] == 25.0e-6
 
 
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-opus-5-5"])
+def test_opus_5_5_and_5_6_official_prices(model):
+    pricing = cost.get_pricing(model)
+    assert pricing is not None
+    row = {
+        "input_tokens": 1_000_000,
+        "output_tokens": 1_000_000,
+        "cache_read_tokens": 1_000_000,
+        "cache_creation_tokens": 2_000_000,
+        "cache_creation_1h_tokens": 1_000_000,
+    }
+    # 4 (in) + 20 (out) + 0.20 (read) + 5 (1M 5m write) + 8 (1M 1h write) = 37.20
+    assert cost.calc_cost(row, pricing) == pytest.approx(37.20)
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-6", "claude-sonnet-5-5"])
+def test_sonnet_5_5_and_5_6_official_prices(model):
+    pricing = cost.get_pricing(model)
+    assert pricing is not None
+    row = {
+        "input_tokens": 1_000_000,
+        "output_tokens": 1_000_000,
+        "cache_read_tokens": 1_000_000,
+        "cache_creation_tokens": 2_000_000,
+        "cache_creation_1h_tokens": 1_000_000,
+    }
+    # 2 (in) + 10 (out) + 0.10 (read) + 2.50 (1M 5m write) + 4 (1M 1h write) = 18.60
+    assert cost.calc_cost(row, pricing) == pytest.approx(18.60)
+
+
 def test_synthetic_costs_nothing():
     row = {"input_tokens": 10, "output_tokens": 10, "cache_read_tokens": 10, "cache_creation_tokens": 10}
     assert cost.calc_cost(row, cost.get_pricing("<synthetic>")) == 0.0
