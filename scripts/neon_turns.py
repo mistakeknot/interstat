@@ -28,6 +28,11 @@ T3_REQUIRED = {
     "orchestration_v2_projection_subagents": {"thread_id", "run_id", "child_thread_id", "provider_thread_id", "origin", "payload_json"},
     "orchestration_v2_projection_threads": {"thread_id", "payload_json"},
 }
+T3_COVERAGE_TABLES = {
+    "orchestration_v2_projection_provider_turns": {"provider_turn_id", "provider_thread_id", "started_at", "completed_at"},
+    "orchestration_v2_projection_provider_threads": {"provider_thread_id", "provider", "payload_json"},
+}
+NO_REPLY_STATUSES = {"failed", "cancelled", "canceled", "interrupted", "aborted"}
 
 
 def _open_ro(path: Path, label: str, timeout: float = 1.0) -> sqlite3.Connection:
@@ -69,12 +74,14 @@ def _t3_load_maps(conn: sqlite3.Connection, tables: set[str]):
 
     pturn_to_run: dict[str, str] = {}
     if {"orchestration_v2_projection_provider_turns", "orchestration_v2_projection_run_attempts"} <= tables:
-        for ptid, rid in conn.execute(
-            "SELECT pt.provider_turn_id, ra.run_id FROM orchestration_v2_projection_provider_turns pt "
-            "JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id"
-        ):
-            if ptid and rid:
-                pturn_to_run[ptid] = rid
+        pt_cols = {r[1] for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_provider_turns)")}
+        if "run_attempt_id" in pt_cols:
+            for ptid, rid in conn.execute(
+                "SELECT pt.provider_turn_id, ra.run_id FROM orchestration_v2_projection_provider_turns pt "
+                "JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id"
+            ):
+                if ptid and rid:
+                    pturn_to_run[ptid] = rid
 
     native_to_thread: dict[str, str] = {}
     if "orchestration_v2_projection_provider_threads" in tables:
@@ -145,21 +152,65 @@ def _load_t3_evidence(conn: sqlite3.Connection, thread_ids: set[str], run_user_m
     return msgs_by_t, msg_by_run, cmds_by_run, cmds_by_pturn, ti_pturn_to_run
 
 
+def _canon_t3_provider(prov: str | None) -> str | None:
+    p = (prov or "").strip().lower()
+    if p in ("claude", "claudeagent") or p.endswith("claude"):
+        return "claude"
+    if p == "codex":
+        return "codex"
+    if p == "antigravity":
+        return "neon"
+    return None
+
+
+def _span_touches_window(started: str | None, completed: str | None, status: str | None, ctx: ScanContext) -> bool:
+    s_ts, e_ts = parse_ts(started), parse_ts(completed)
+    if s_ts is not None and e_ts is not None:
+        return e_ts >= ctx.since and (ctx.until is None or s_ts <= ctx.until)
+    if e_ts is not None:
+        return ctx.in_window(e_ts)
+    if s_ts is not None:
+        if (status or "").lower() in ("running", "in_progress"):
+            return ctx.until is None or s_ts <= ctx.until
+        return ctx.in_window(s_ts)
+    return False
+
+
+def _t3_reply_state(status: str | None, payload_json: str | None) -> str:
+    """'replied', 'none' (T3 recorded zero tokens) or 'unknown' (stopped, and T3 has no count)."""
+    if (status or "").lower() not in NO_REPLY_STATUSES:
+        return "replied"
+    try:
+        d = json.loads(payload_json or "{}")
+    except (ValueError, TypeError):
+        return "unknown"
+    tu = d.get("turnTokenUsage") if isinstance(d, dict) else None
+    if not isinstance(tu, dict) or tu.get("usageStatus") == "unavailable" or tu.get("inputTokens") is None or tu.get("outputTokens") is None:
+        return "unknown"
+    return "none" if tu["inputTokens"] == 0 and tu["outputTokens"] == 0 else "replied"
+
+
 def _check_t3_log_coverage(
-    conn: sqlite3.Connection,
-    tables: set[str],
-    ctx: ScanContext,
-    existing_sessions: list[SessionData],
+    conn: sqlite3.Connection, tables: set[str], ctx: ScanContext, existing_sessions: list[SessionData],
 ) -> None:
-    if not ({"orchestration_v2_projection_provider_turns", "orchestration_v2_projection_provider_threads"} <= tables):
-        ctx.diag["t3_log_coverage"] = {"checked": False, "reason": "provider_turns or provider_threads table absent"}
-        return
-    pt_info: dict[str, tuple[str, str | None]] = {}
+    for tbl, req_cols in T3_COVERAGE_TABLES.items():
+        if tbl not in tables:
+            ctx.diag["t3_log_coverage"] = {"checked": False, "reason": f"missing table {tbl}"}
+            ctx.add_gap("missing_t3_schema", "missing_usage", 1, None, f"T3 state missing table {tbl} needed for log coverage")
+            return
+        present = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})")}
+        missing = req_cols - present
+        if missing:
+            ctx.diag["t3_log_coverage"] = {"checked": False, "reason": f"{tbl} missing {', '.join(sorted(missing))}"}
+            ctx.add_gap("missing_t3_schema", "missing_usage", 1, None, f"T3 table {tbl} missing columns: {', '.join(sorted(missing))}")
+            return
+
+    pt_cols = {r[1] for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_provider_turns)")}
+    has_status = "status" in pt_cols
+    has_payload = "payload_json" in pt_cols
+
+    pt_info: dict[str, tuple[str | None, str, str | None]] = {}
     for ptid, prov, pj in conn.execute("SELECT provider_thread_id, provider, payload_json FROM orchestration_v2_projection_provider_threads"):
-        p_low = (prov or "").lower()
-        canon = "claude" if "claude" in p_low else ("codex" if p_low == "codex" else None)
-        if canon is None:
-            continue
         nid = None
         try:
             ntr = json.loads(pj).get("nativeThreadRef")
@@ -167,37 +218,58 @@ def _check_t3_log_coverage(
                 nid = ntr["nativeId"]
         except (ValueError, TypeError):
             pass
-        pt_info[ptid] = (canon, nid)
+        pt_info[ptid] = (_canon_t3_provider(prov), prov or "unknown", nid)
 
     t3_sids: dict[str, set[str]] = {"claude": set(), "codex": set()}
     no_nid: dict[str, int] = {"claude": 0, "codex": 0}
-    for ptid, started, completed in conn.execute(
-        "SELECT provider_thread_id, started_at, completed_at FROM orchestration_v2_projection_provider_turns"
-    ):
+    unknown_provs: set[str] = set()
+    unknown_prov_turns = 0
+    excluded_no_reply = 0
+    unknown_reply: dict[str, list[str | None]] = {"claude": [], "codex": []}
+    sel = f"provider_thread_id, started_at, completed_at, {'status' if has_status else 'NULL'}, {'payload_json' if has_payload else 'NULL'}"
+    for ptid, started, completed, status, pj in conn.execute(f"SELECT {sel} FROM orchestration_v2_projection_provider_turns"):
+        if not _span_touches_window(started, completed, status, ctx):
+            continue
         if ptid not in pt_info:
+            unknown_provs.add("missing_provider_thread")
+            unknown_prov_turns += 1
             continue
-        ts = parse_ts(completed) or parse_ts(started)
-        if not ctx.in_window(ts):
+        canon, raw_prov, nid = pt_info[ptid]
+        if canon is None:
+            unknown_provs.add(raw_prov)
+            unknown_prov_turns += 1
             continue
-        canon, nid = pt_info[ptid]
+        if canon == "neon":
+            continue
+        reply = _t3_reply_state(status, pj)
+        if reply == "none":
+            excluded_no_reply += 1
+            continue
+        if reply == "unknown":
+            unknown_reply[canon].append(nid)
+            continue
         if nid:
             t3_sids[canon].add(nid)
         else:
             no_nid[canon] += 1
+            ctx.add_gap("t3_turn_without_native_id", "missing_usage", 1, None, "T3 Claude/Codex turn in window has no native session ID", provider=canon)
 
-    read_sids = {
-        p: {s.session_id for s in existing_sessions if s.provider == p}
-        for p in ("claude", "codex")
-    }
-    cov: dict = {"checked": True}
+    if unknown_prov_turns:
+        ctx.add_gap("t3_unknown_provider", "missing_usage", unknown_prov_turns, None, f"T3 recorded turns for unknown provider(s): {', '.join(sorted(unknown_provs))}")
+
+    if excluded_no_reply:
+        ctx.diag["t3_excluded_no_reply_turns"] = excluded_no_reply
+        ctx.diag["t3_excluded_no_reply_reason"] = "T3 status in {failed,cancelled,interrupted,aborted} with zero T3 turnTokenUsage"
+
+    cov: dict = {"checked": True, "unknown_providers": sorted(unknown_provs)}
     for p in ("claude", "codex"):
-        missing = sorted(t3_sids[p] - read_sids[p])
-        cov[p] = {
-            "t3_sessions": len(t3_sids[p]),
-            "missing_sessions": len(missing),
-            "missing_ids": missing,
-            "turns_without_native_id": no_nid[p],
-        }
+        missing = sorted(t3_sids[p] - ctx.read_window_sids[p])
+        cov[p] = {"t3_sessions": len(t3_sids[p]), "missing_sessions": len(missing), "missing_ids": missing, "turns_without_native_id": no_nid[p]}
+        if missing:
+            ctx.add_gap("missing_t3_session_logs", "missing_usage", len(missing), None, "T3 sessions with turns in window have no usage read from logs", provider=p)
+        unread = sum(1 for nid in unknown_reply[p] if nid is None or nid not in ctx.read_window_sids[p])
+        if unread:
+            ctx.add_gap("t3_stopped_turn_unknown_usage", "uncertain_cost", unread, None, "stopped T3 turns whose usage is unknown and whose session has no usage in the logs", provider=p)
     ctx.diag["t3_log_coverage"] = cov
 
 
@@ -261,20 +333,15 @@ def load_neon_and_t3(
             sess = SessionData("neon", tid, str(neon_usage_path))
             if tid in parent_of:
                 sess.parent_session_id, sess.parent_turn_key = parent_of[tid]
-            t_msgs, used_msgs = msgs_by_t.get(tid, []), set()
             for row in rows:
                 row_no += 1
                 ptid, _, started, completed, model, uncached, cached, cwrite, out_tok, tot_tok, status = row
                 s_ts, e_ts, rid = parse_ts(started), parse_ts(completed), pturn_to_run.get(ptid)
                 turn = Turn("neon", tid, str(neon_usage_path), row_no, turn_key=rid or ptid, start_ts=s_ts, end_ts=e_ts or s_ts)
-                text = msg_by_run.get(tid, {}).get(rid or "", "")
-                if not text and rid is None and t_msgs:
-                    cand = [mi for mi, m in enumerate(t_msgs) if mi not in used_msgs and m[0] is None and (not m[1] or m[1] <= (started or completed or ""))]
-                    if cand:
-                        used_msgs.add(cand[-1])
-                        text = t_msgs[cand[-1]][2]
+                # Recorded run link only; no message fallback.
+                text = msg_by_run.get(tid, {}).get(rid, "") if rid else ""
                 apply_task_text(turn, text, ctx)
-                for cmd in cmds_by_pturn.get(ptid) or (cmds_by_run.get(tid, {}).get(rid or "", []) if rid else []):
+                for cmd in cmds_by_pturn.get(ptid) or (cmds_by_run.get(tid, {}).get(rid, []) if rid else []):
                     turn.bd_ids.update(extract_bd_write_items(cmd, ctx.id_re, ctx.allowed))
                 finalize_turn_direct_evidence(turn)
 
@@ -284,12 +351,19 @@ def load_neon_and_t3(
                     if is_inc:
                         turn.incomplete = True
                         ctx.diag["neon_incomplete_turns"] += 1
+                        ctx.add_gap("incomplete_turn", "missing_usage", 1, tot_tok if type(tot_tok) is int and tot_tok >= 0 else None, "Neon turn still running or incomplete", provider="neon")
                     if missing_tok:
                         turn.incomplete = True
                         ctx.diag["neon_rows_without_tokens"] += 1
                         ctx.diag["replies_without_usage"] += 1
+                        ctx.add_gap("reply_without_usage", "missing_usage", 1, None, "Neon turn row has missing token counts", provider="neon")
                     else:
-                        record_usage(turn, model or "unknown", {"input_tokens": uncached, "output_tokens": out_tok, "cache_read_tokens": cached or 0, "cache_creation_tokens": cwrite or 0}, ctx)
+                        c_val, cw_val = cached or 0, cwrite or 0
+                        parts = (uncached, c_val, cw_val, out_tok, tot_tok)
+                        if any(type(v) is not int or v < 0 for v in parts) or (uncached + c_val + cw_val + out_tok != tot_tok):
+                            ctx.add_gap("invalid_usage_parts", "missing_usage", 1, tot_tok if type(tot_tok) is int and tot_tok >= 0 else None, "Neon token parts do not add up to declared total", provider="neon")
+                        else:
+                            record_usage(turn, model or "unknown", {"input_tokens": uncached, "output_tokens": out_tok, "cache_read_tokens": c_val, "cache_creation_tokens": cw_val}, ctx)
                 sess.turns.append(turn)
                 if rid:
                     sess.turn_idx_by_key[rid] = len(sess.turns) - 1

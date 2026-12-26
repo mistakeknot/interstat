@@ -19,7 +19,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from claude_usage import parse_assistant_entry  # noqa: E402
-from cost import calc_cost, get_pricing  # noqa: E402
+from cost import PRICING, calc_cost  # noqa: E402
 from profile import normalized_record  # noqa: E402
 
 MIN_SINCE = dt.datetime(2026, 12, 27, 0, 0, 0, tzinfo=dt.timezone.utc)
@@ -32,30 +32,22 @@ TOKEN_KINDS = ("input", "output", "cache_read", "cache_creation", "total")
 # Verified official list prices (exact model names only; never prefix-matched).
 EXTRA_PRICING: dict[str, dict] = {
     "gemini-4-neon": {
-        "input": 3.0e-6,
-        "output": 15.0e-6,
-        "cache_read": 0.15e-6,
-        "cache_create": 3.0e-6,  # no cache creation price listed; billed as input
+        "input": 3.0e-6, "output": 15.0e-6, "cache_read": 0.15e-6, "cache_create": 3.0e-6,
         "cache_create_note": "cache creation tokens billed at input rate (no cache creation price listed)",
         "label": "list-price equivalent, not billed",
-        "source": "https://ai.google.dev/gemini-api/docs/pricing",
-        "date": "2026-12-26",
+        "source": "https://ai.google.dev/gemini-api/docs/pricing", "date": "2026-12-26",
     },
     "gpt-6.3-astra": {
-        "input": 8.0e-6,
-        "output": 40.0e-6,
-        "cache_read": 0.40e-6,
-        "cache_create": 10.0e-6,  # 30-minute default (12-hour is 20.0e-6)
+        "input": 8.0e-6, "output": 40.0e-6, "cache_read": 0.40e-6, "cache_create": 10.0e-6,
         "cache_create_note": "cache write TTL not in log; billed at 30-minute rate",
-        "long_context_threshold": 272_000,
-        "long_context_input_multiplier": 2.0,
+        "long_context_threshold": 272_000, "long_context_input_multiplier": 2.0,
         "long_context_output_multiplier": 1.5,
         "label": "list-price equivalent, not billed",
-        "source": "https://developers.openai.com/api/docs/pricing",
-        "date": "2026-12-26",
+        "source": "https://developers.openai.com/api/docs/pricing", "date": "2026-12-26",
     },
 }
 
+DATE_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})$")
 # Exact launch-line grammar matching launch-report (LINE, ROLE, ticket()).
 LAUNCH_LINE_RE = re.compile(
     r"Launch: v1 bead=(?P<bead>[a-z][a-z0-9]*-[a-z0-9]+(?:\.[0-9]+)*) "
@@ -67,18 +59,8 @@ LAUNCH_LINE_RE = re.compile(
 )
 LAUNCH_ROLE_RE = re.compile(r"Act as the [a-z]+ sub-agent for this task\.")
 LAUNCH_TOP = 6
-CLIENT_KEY_RE = re.compile(
-    r'(?i)\b(?:client[_-]?request[_-]?id|request[_-]?id|idempotency[_-]?key'
-    r'|correlation[_-]?id|trace[_-]?id)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|\S+)'
-)
-FENCED_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_]+))")
 BD_GLOBAL_VAL_FLAGS = {"--actor", "--db", "--config", "--format", "-C", "--dir", "--host", "--port"}
-BD_NON_ID_VAL_FLAGS = {
-    "--actor", "--title", "--description", "--notes", "--reason", "--comment", "--message",
-    "-m", "--body", "--label", "--assignee", "--status", "--type", "--priority", "--db", "--format",
-}
-BD_ID_VAL_FLAGS = {"--id", "--parent"}
 BD_WORD_RE = re.compile(r"\bbd(?:-hub)?\b")
 SHELL_TOOLS = {"Bash", "bash", "shell", "exec", "exec_command"}
 
@@ -103,17 +85,18 @@ class Turn:
     source_path: str
     line_no: int
     turn_key: str | None = None
+    turn_model: str | None = None
     start_ts: dt.datetime | None = None
     end_ts: dt.datetime | None = None
     launch_bead: str | None = None
     fixed_ids: set[str] = field(default_factory=set)
     bd_ids: set[str] = field(default_factory=set)
-    bare_ids: set[str] = field(default_factory=set)
     direct_label: str | None = None
     direct_source: str | None = None
     final_label: str = "unassigned"
     final_source: str = "unassigned"
     incomplete: bool = False
+    has_any_usage: bool = False
     has_window_usage: bool = False
     tokens: dict[str, int] = field(default_factory=zero_tokens)
     known_cost: float = 0.0
@@ -146,50 +129,64 @@ class ScanContext:
     id_re: re.Pattern[str]
     allowed: set[str] | None
     diag: dict
-    fixed_re: re.Pattern[str] = field(init=False)
-    bare_re: re.Pattern[str] = field(init=False)
+    top_bead_re: re.Pattern[str] = field(init=False)
     seen_replies: set[tuple[str, str]] = field(default_factory=set)
     raw_totals: dict[str, dict[str, int]] = field(default_factory=lambda: collections.defaultdict(zero_tokens))
     unpriced_models: dict[str, int] = field(default_factory=dict)
     price_notes: dict[str, dict] = field(default_factory=dict)
     pricing_caveats: set[str] = field(default_factory=set)
     root_stats: dict[str, dict] = field(default_factory=dict)
+    gaps: dict[str, dict] = field(default_factory=dict)
+    read_window_sids: dict[str, set[str]] = field(default_factory=lambda: collections.defaultdict(set))
+    provider_gaps: set[str | None] = field(default_factory=set)
 
     def __post_init__(self) -> None:
-        boundary = r"(?![A-Za-z0-9_-]|\.[0-9])"
-        self.fixed_re = re.compile(rf"(?i)(?<![A-Za-z0-9_-])(?:bead\s*[:=]\s*|builder\s+for\s+)(?P<id>{self.id_pattern}){boundary}")
-        self.bare_re = re.compile(rf"(?<![A-Za-z0-9_-])(?P<id>{self.id_pattern}){boundary}")
+        self.top_bead_re = re.compile(rf"^(?:Review:\s+)?bead=(?P<id>{self.id_pattern})(?:\s|$)")
 
     def in_window(self, ts: dt.datetime | None) -> bool:
         return ts is not None and ts >= self.since and (self.until is None or ts <= self.until)
+
+    def add_gap(self, kind: str, severity: str, count: int = 1, tokens: int | None = None, message: str = "", *, provider: str | None = None) -> None:
+        self.provider_gaps.add(provider)
+        g = self.gaps.get(kind)
+        if g is None:
+            self.gaps[kind] = {"kind": kind, "severity": severity, "count": count, "tokens": tokens, "message": message or kind}
+        else:
+            g["count"] += count
+            if tokens is not None:
+                g["tokens"] = (g["tokens"] or 0) + tokens
 
 
 def parse_ts(value: object) -> dt.datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        p = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+    return p if p.tzinfo else p.replace(tzinfo=dt.timezone.utc)
 
 
 def parse_cli_bound(value: str, *, end_of_day: bool = False) -> dt.datetime:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         base = dt.datetime.fromisoformat(value).replace(tzinfo=dt.timezone.utc)
         return base + dt.timedelta(days=1) - dt.timedelta(microseconds=1) if end_of_day else base
-    parsed = parse_ts(value)
-    if parsed is None:
+    p = parse_ts(value)
+    if p is None:
         raise ValueError(f"invalid ISO date/timestamp: {value!r}")
-    return parsed
+    return p
 
 
 def lookup_pricing(model: str | None) -> dict | None:
+    """Exact table match, or date-suffixed match in cost.PRICING. No prefix/family guess."""
     if not model:
         return None
     if model in EXTRA_PRICING:
         return EXTRA_PRICING[model]
-    return get_pricing(model)
+    if model in PRICING:
+        return PRICING[model]
+    m = DATE_SUFFIX_RE.fullmatch(model)
+    return PRICING.get(m.group("base")) if m else None
 
 
 def parse_launch_ticket(text: str) -> tuple[str, dict[str, str]]:
@@ -200,9 +197,7 @@ def parse_launch_ticket(text: str) -> tuple[str, dict[str, str]]:
     if lines and lines[0].startswith("Review:"):
         lines = lines[1:]
     if not lines or not lines[0].startswith("Launch:"):
-        if any(LAUNCH_LINE_RE.fullmatch(x.strip()) for x in lines[:LAUNCH_TOP]):
-            return "ticket in the wrong place", {}
-        return "no ticket", {}
+        return ("ticket in the wrong place", {}) if any(LAUNCH_LINE_RE.fullmatch(x.strip()) for x in lines[:LAUNCH_TOP]) else ("no ticket", {})
     found = LAUNCH_LINE_RE.fullmatch(lines[0])
     if not found or (len(lines) > 1 and lines[1].startswith("Launch:")):
         return "unreadable ticket", {}
@@ -215,20 +210,14 @@ def apply_task_text(turn: Turn, text: str, ctx: ScanContext) -> None:
     state, fields = parse_launch_ticket(text)
     if state == "unreadable ticket":
         ctx.diag["unreadable_launch_lines"] += 1
-    elif state == "matched":
-        cand = fields["bead"]
-        if ctx.allowed is None or cand in ctx.allowed:
-            turn.launch_bead = cand
-    cleaned = FENCED_BLOCK_RE.sub("\n", text)
-    unquoted = "\n".join(ln for ln in cleaned.splitlines() if not ln.lstrip().startswith((">", "Launch:")))
-    unquoted = CLIENT_KEY_RE.sub(" ", unquoted)
-    for m in ctx.fixed_re.finditer(unquoted):
-        if ctx.allowed is None or m.group("id") in ctx.allowed:
-            turn.fixed_ids.add(m.group("id"))
-    if ctx.allowed is not None:
-        for m in ctx.bare_re.finditer(unquoted):
-            if m.group("id") in ctx.allowed:
-                turn.bare_ids.add(m.group("id"))
+    elif state == "matched" and (ctx.allowed is None or fields["bead"] in ctx.allowed):
+        turn.launch_bead = fields["bead"]
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    for ln in (lines[:3] if (lines and LAUNCH_ROLE_RE.fullmatch(lines[0])) else lines[:2]):
+        if not ln.startswith("Launch:"):
+            m = ctx.top_bead_re.match(ln)
+            if m and (ctx.allowed is None or m.group("id") in ctx.allowed):
+                turn.fixed_ids.add(m.group("id"))
 
 
 def strip_heredocs(script: str) -> str:
@@ -275,25 +264,15 @@ def extract_bd_write_items(command: str, id_re: re.Pattern[str], allowed: set[st
         if i >= len(cmd):
             continue
         sub, i = cmd[i], i + 1
-        if sub == "comments":
-            if i >= len(cmd) or cmd[i] != "add":
-                continue
-            i += 1
-        elif sub not in ("update", "close", "create"):
-            continue
-        while i < len(cmd):
-            tok, i = cmd[i], i + 1
-            if tok.startswith("-"):
-                flag, eq, val = tok.partition("=")
-                if flag in BD_ID_VAL_FLAGS:
-                    cand = val if eq else (cmd[i] if i < len(cmd) else "")
-                    i += 0 if eq else (1 if i < len(cmd) else 0)
-                    if id_re.fullmatch(cand) and (allowed is None or cand in allowed):
-                        found.add(cand)
-                elif not eq and flag in BD_NON_ID_VAL_FLAGS and i < len(cmd):
-                    i += 1
-            elif id_re.fullmatch(tok) and (allowed is None or tok in allowed):
-                found.add(tok)
+        if sub == "comments" and i + 1 < len(cmd) and cmd[i] == "add":
+            cand = cmd[i + 1]
+            if not cand.startswith("-") and id_re.fullmatch(cand) and (allowed is None or cand in allowed):
+                found.add(cand)
+        elif sub in ("update", "close"):
+            while i < len(cmd) and not cmd[i].startswith("-"):
+                cand, i = cmd[i], i + 1
+                if id_re.fullmatch(cand) and (allowed is None or cand in allowed):
+                    found.add(cand)
     return found
 
 
@@ -304,9 +283,6 @@ def finalize_turn_direct_evidence(turn: Turn) -> None:
     elif len(strong) == 1:
         turn.direct_label = next(iter(strong))
         turn.direct_source = "launch_line" if turn.launch_bead else ("fixed_form" if turn.fixed_ids else "bd_write")
-    elif turn.bare_ids:
-        turn.direct_label = "several" if len(turn.bare_ids) > 1 else next(iter(turn.bare_ids))
-        turn.direct_source = "several" if len(turn.bare_ids) > 1 else "items_list"
 
 
 def _parse_jsonl_line(raw_line: bytes) -> dict:
@@ -316,37 +292,53 @@ def _parse_jsonl_line(raw_line: bytes) -> dict:
     return obj
 
 
-def stream_jsonl(path: Path, diag: dict):
+def _open_with_archive_fallback(path: Path, root_key: str | None):
     try:
-        fh = path.open("rb")
+        return path.open("rb")
     except OSError:
-        diag["unreadable_files"] += 1
+        if root_key and path.parent.name != "archived_sessions":
+            rk = Path(root_key)
+            arch_dirs = [rk / "archived_sessions"] + ([rk.parent / "archived_sessions"] if rk.name == "sessions" else [])
+            for arch in arch_dirs:
+                if arch.is_dir():
+                    for cand in [arch / path.name] + sorted(arch.glob(f"*/*/*/{path.name}")):
+                        if cand.is_file():
+                            try:
+                                return cand.open("rb")
+                            except OSError:
+                                pass
+        raise
+
+
+def stream_jsonl(path: Path, ctx: ScanContext, root_key: str | None = None, *, provider: str | None = None):
+    try:
+        fh = _open_with_archive_fallback(path, root_key)
+    except OSError:
+        ctx.diag["unreadable_files"] += 1
+        ctx.add_gap("unreadable_file", "missing_usage", 1, None, "log file found but could not be read or disappeared", provider=provider)
         return
-    diag["files_read"] += 1
+    ctx.diag["files_read"] += 1
+    if root_key and root_key in ctx.root_stats:
+        ctx.root_stats[root_key]["files_read"] += 1
     with fh:
         size_before = os.fstat(fh.fileno()).st_size
         for line_no, raw_line in enumerate(fh, 1):
             if not raw_line.strip():
                 continue
-            had_nl = raw_line.endswith(b"\n")
             try:
                 yield line_no, _parse_jsonl_line(raw_line)
             except (ValueError, UnicodeDecodeError):
-                diag["unreadable_lines"] += 1
-                if not had_nl:
-                    diag["cut_off_lines"] += 1
+                ctx.diag["unreadable_lines"] += 1
+                if not raw_line.endswith(b"\n"):
+                    ctx.diag["cut_off_lines"] += 1
+                ctx.add_gap("unreadable_line", "missing_usage", 1, None, "malformed or cut-off JSONL line could not be parsed", provider=provider)
         if os.fstat(fh.fileno()).st_size > size_before:
-            diag["files_grew_during_read"] += 1
+            ctx.diag["files_grew_during_read"] += 1
 
 
 def record_usage(
-    turn: Turn,
-    model: str,
-    usage_row: dict,
-    ctx: ScanContext,
-    *,
-    per_request: bool = True,
-    root_key: str | None = None,
+    turn: Turn, model: str, usage_row: dict, ctx: ScanContext,
+    *, per_request: bool = True, root_key: str | None = None,
 ) -> None:
     toks = {
         "input": int(usage_row.get("input_tokens", 0) or 0),
@@ -355,6 +347,8 @@ def record_usage(
         "cache_creation": int(usage_row.get("cache_creation_tokens", 0) or 0),
     }
     toks["total"] = toks["input"] + toks["output"] + toks["cache_read"] + toks["cache_creation"]
+    if model == "<synthetic>" and toks["total"] == 0:
+        return
     turn.has_window_usage = True
     add_tokens(turn.tokens, toks)
     add_tokens(ctx.raw_totals[turn.provider], toks)
@@ -366,21 +360,61 @@ def record_usage(
     if pricing is not None and pricing.get("long_context_threshold") is not None and not per_request:
         price_row = dict(usage_row, context_tokens=None)
         turn.cost_notes.add(SHORT_RATE_NOTE)
-        ctx.diag["short_rate_caveat"] = True
         ctx.pricing_caveats.add(f"{model}: short rate, may be too low (log lacks per-request counts)")
+        ctx.add_gap("short_rate_only", "uncertain_cost", 1, toks["total"], "long-context model priced at short rate (log lacks per-request counts)", provider=turn.provider)
     cost = calc_cost(price_row, pricing) if pricing is not None else None
     if cost is None:
         turn.has_unpriced = True
         ctx.unpriced_models[model] = ctx.unpriced_models.get(model, 0) + toks["total"]
+        ctx.add_gap("unpriced_model", "uncertain_cost", 1, toks["total"], "tokens from models without an exact or dated price", provider=turn.provider)
     else:
         turn.known_cost += cost
         for unknown in usage_row.get("pricing_unknowns") or ():
             turn.cost_notes.add(UNPRICED_EXTRAS_NOTE)
             ctx.pricing_caveats.add(f"{model}: {unknown}, cost may be wrong")
+            if unknown == "cache_write_ttl_unreported":
+                ctx.add_gap("unknown_cache_write_pricing", "uncertain_cost", 1, toks["cache_creation"], "cache-write price or duration unknown", provider=turn.provider)
+            else:
+                ctx.add_gap("unpriced_extra_charges", "uncertain_cost", 1, toks["total"], "usage contains charges this report cannot price", provider=turn.provider)
         if all(k in pricing for k in ("label", "source", "date")):
             ctx.price_notes[model] = {k: pricing[k] for k in ("label", "source", "date")}
         if toks["cache_creation"] > 0 and pricing.get("cache_create_note"):
             ctx.pricing_caveats.add(f"{model}: {pricing['cache_create_note']}")
+            ctx.add_gap("unknown_cache_write_pricing", "uncertain_cost", 1, toks["cache_creation"], "cache-write price or duration unknown", provider=turn.provider)
+
+
+def _valid_codex_usage(raw: object) -> bool:
+    if not isinstance(raw, dict) or "input_tokens" not in raw or "output_tokens" not in raw:
+        return False
+    if any(k in raw and raw[k] is not None and (type(raw[k]) is not int or raw[k] < 0) for k in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens", "total_tokens")):
+        return False
+    inp, out = raw["input_tokens"], raw["output_tokens"]
+    if (raw.get("cached_input_tokens") or 0) + (raw.get("cache_write_input_tokens") or 0) > inp:
+        return False
+    return (raw.get("reasoning_output_tokens") is None or raw["reasoning_output_tokens"] <= out) and (raw.get("total_tokens") is None or raw["total_tokens"] == inp + out)
+
+
+def _counts_for_own_session(sess: SessionData) -> bool:
+    """A subagent file that shares its parent's session ID never counts as reading the parent."""
+    return not (sess.is_subagent and (sess.parent_session_id is None or sess.session_id == sess.parent_session_id))
+
+
+def _emit_reply(provider: str, rid: str, info: dict, ctx: ScanContext, root_key: str | None, sess: SessionData, *, codex: bool = False) -> None:
+    if info["state"] == "valid" and ctx.in_window(info["first_ts"]) and _counts_for_own_session(sess):
+        ctx.read_window_sids[provider].add(info["turn"].session_id)
+    if (provider, rid) in ctx.seen_replies:
+        return
+    ctx.seen_replies.add((provider, rid))
+    if not ctx.in_window(info["first_ts"]):
+        return
+    if info["state"] == "valid":
+        row = normalized_record("codex", info["model"], info["usage"], codex=True) if codex else info["rec"]
+        record_usage(info["turn"], info["model"] if codex else info["rec"]["model"], row, ctx, per_request=True, root_key=root_key)
+    elif info["state"] == "invalid":
+        ctx.add_gap("invalid_usage_parts", "missing_usage", 1, None, "reply has negative or inconsistent token counts", provider=provider)
+    else:
+        ctx.diag["replies_without_usage"] += 1
+        ctx.add_gap("reply_without_usage", "missing_usage", 1, None, "assistant reply has missing or empty usage", provider=provider)
 
 
 def parse_claude_file(path: Path, ctx: ScanContext, root_key: str | None = None) -> SessionData:
@@ -388,30 +422,25 @@ def parse_claude_file(path: Path, ctx: ScanContext, root_key: str | None = None)
     sid = path.parent.parent.name if path.parent.name == "subagents" else path.stem
     cid = path.stem[6:] if is_sub and path.stem.startswith("agent-") else None
     sess = SessionData("claude", sid, str(path), is_subagent=is_sub, child_id=cid, parent_session_id=sid if is_sub else None)
-    tool_use_turn: dict[str, int] = {}
-    no_usage_ids, used_ids = set(), set()
-    cur: Turn | None = None
-    if root_key and root_key in ctx.root_stats:
-        ctx.root_stats[root_key]["files_read"] += 1
+    tool_use_turn, file_replies, cur, seen_sid = {}, {}, None, False
 
-    for line_no, entry in stream_jsonl(path, ctx.diag):
-        if isinstance(entry.get("sessionId"), str) and entry["sessionId"]:
-            sess.session_id = entry["sessionId"]
+    for ln, entry in stream_jsonl(path, ctx, root_key, provider="claude"):
+        esid = entry.get("sessionId") if isinstance(entry.get("sessionId"), str) and entry["sessionId"] else sess.session_id
+        if not seen_sid and isinstance(entry.get("sessionId"), str) and entry["sessionId"]:
+            seen_sid, sess.session_id = True, entry["sessionId"]
             if sess.is_subagent:
                 sess.parent_session_id = entry["sessionId"]
         if entry.get("isSidechain") and isinstance(entry.get("agentId"), str):
             sess.is_subagent, sess.child_id = True, entry["agentId"]
-        if sess.is_subagent and sess.first_parent_uuid is None and isinstance(entry.get("parentUuid"), str):
+        if sess.is_subagent and sess.first_parent_uuid is None and not sess.turns and isinstance(entry.get("parentUuid"), str) and entry["parentUuid"] not in sess.uuid_to_turn:
             sess.first_parent_uuid = entry["parentUuid"]
         etype, ts = entry.get("type"), parse_ts(entry.get("timestamp"))
         if etype == "user":
             content = entry["message"].get("content") if isinstance(entry.get("message"), dict) else None
             is_tr = isinstance(content, list) and bool(content) and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
             if not is_tr and not entry.get("isMeta"):
-                text = content if isinstance(content, str) else "\n".join(
-                    b.get("text", "") for b in (content or []) if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
-                )
-                cur = Turn("claude", sess.session_id, str(path), line_no, start_ts=ts, end_ts=ts)
+                text = content if isinstance(content, str) else "\n".join(b.get("text", "") for b in (content or []) if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+                cur = Turn("claude", esid, str(path), ln, start_ts=ts, end_ts=ts)
                 apply_task_text(cur, text, ctx)
                 sess.turns.append(cur)
             else:
@@ -420,15 +449,13 @@ def parse_claude_file(path: Path, ctx: ScanContext, root_key: str | None = None)
                     t_idx = next((tool_use_turn[b["tool_use_id"]] for b in (content or []) if isinstance(b, dict) and b.get("tool_use_id") in tool_use_turn), None)
                     if t_idx is None and isinstance(entry.get("sourceToolAssistantUUID"), str):
                         t_idx = sess.uuid_to_turn.get(entry["sourceToolAssistantUUID"])
-                    if t_idx is None and sess.turns:
-                        t_idx = len(sess.turns) - 1
                     if t_idx is not None:
                         sess.subagent_turn_by_child[tur["agentId"]] = t_idx
             if isinstance(entry.get("uuid"), str) and sess.turns:
                 sess.uuid_to_turn[entry["uuid"]] = len(sess.turns) - 1
         elif etype == "assistant" and not entry.get("isApiErrorMessage"):
-            if cur is None:
-                cur = Turn("claude", sess.session_id, str(path), line_no, start_ts=ts, end_ts=ts)
+            if cur is None or cur.session_id != esid:
+                cur = Turn("claude", esid, str(path), ln, start_ts=ts, end_ts=ts)
                 sess.turns.append(cur)
             if ts is not None and (cur.end_ts is None or ts > cur.end_ts):
                 cur.end_ts = ts
@@ -438,27 +465,32 @@ def parse_claude_file(path: Path, ctx: ScanContext, root_key: str | None = None)
             msg = entry.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("content"), list):
                 for b in msg["content"]:
-                    if not isinstance(b, dict) or b.get("type") != "tool_use":
-                        continue
-                    if isinstance(b.get("id"), str):
-                        tool_use_turn[b["id"]] = t_idx
-                    if b.get("name") in SHELL_TOOLS and isinstance(b.get("input"), dict) and isinstance(b["input"].get("command"), str):
-                        cur.bd_ids.update(extract_bd_write_items(b["input"]["command"], ctx.id_re, ctx.allowed))
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        if isinstance(b.get("id"), str):
+                            tool_use_turn[b["id"]] = t_idx
+                        if b.get("name") in SHELL_TOOLS and isinstance(b.get("input"), dict) and isinstance(b["input"].get("command"), str):
+                            cur.bd_ids.update(extract_bd_write_items(b["input"]["command"], ctx.id_re, ctx.allowed))
+            model = msg.get("model") if isinstance(msg, dict) else None
+            raw_u = msg.get("usage") if isinstance(msg, dict) else None
+            rid = str((msg.get("id") if isinstance(msg, dict) else None) or entry.get("uuid") or f"{path}:{ln}")
+            if model == "<synthetic>" and (not isinstance(raw_u, dict) or all((raw_u.get(k) or 0) == 0 for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))):
+                continue
+            slot = file_replies.setdefault(rid, {"first_ts": ts, "turn": cur, "state": "empty", "rec": None, "total": -1})
+            if not isinstance(raw_u, dict) or not raw_u or (raw_u.get("input_tokens") is None and raw_u.get("output_tokens") is None):
+                continue
+            if any(k in raw_u and raw_u[k] is not None and (type(raw_u[k]) is not int or raw_u[k] < 0) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")):
+                if slot["state"] != "valid":
+                    slot["state"] = "invalid"
+                continue
             rec = parse_assistant_entry(entry, str(path))
-            rid = str(rec["response_id"] if rec and rec.get("response_id") else (msg.get("id") if isinstance(msg, dict) else None) or entry.get("uuid") or f"{path}:{line_no}")
-            if rec is None:
-                if ctx.in_window(ts) and rid not in used_ids:
-                    no_usage_ids.add(rid)
-            else:
-                no_usage_ids.discard(rid)
-                used_ids.add(rid)
-                if ctx.in_window(ts) and ("claude", rid) not in ctx.seen_replies:
-                    ctx.seen_replies.add(("claude", rid))
-                    record_usage(cur, rec["model"], rec, ctx, per_request=True, root_key=root_key)
+            if rec is not None:
+                tot = rec["input_tokens"] + rec["output_tokens"] + rec["cache_read_tokens"] + rec["cache_creation_tokens"]
+                if slot["state"] != "valid" or tot > slot["total"]:
+                    slot.update(state="valid", rec=rec, total=tot)
 
-    ctx.diag["replies_without_usage"] += len(no_usage_ids)
+    for rid, info in file_replies.items():
+        _emit_reply("claude", rid, info, ctx, root_key, sess)
     for t in sess.turns:
-        t.session_id = sess.session_id
         finalize_turn_direct_evidence(t)
     return sess
 
@@ -479,164 +511,183 @@ def _extract_codex_cmd(name: object, raw_arg: object) -> str | None:
 
 def parse_codex_file(path: Path, ctx: ScanContext, root_key: str | None = None) -> SessionData:
     sess = SessionData("codex", path.stem, str(path))
-    model_by_turn, current_model, cur = {}, "unknown", None
-    has_tur, tur_recs, tc_recs, prev_total = False, [], [], None
+    cur, prev_total, seen_meta = None, None, False
+    tur_by_turn: dict[int, dict[str, dict]] = collections.defaultdict(dict)
+    tc_by_turn: dict[int, list[tuple]] = collections.defaultdict(list)
     spawn_turn: dict[str, int] = {}
-    seen_meta = False
-    if root_key and root_key in ctx.root_stats:
-        ctx.root_stats[root_key]["files_read"] += 1
+    forked_from_id = fork_ts = replay_end_line = None
 
-    def ensure_turn(tid: str | None, ts: dt.datetime | None, ln: int) -> Turn:
+    def ensure_turn(tid: str | None, ts: dt.datetime | None, ln: int) -> tuple[int, Turn]:
         nonlocal cur
         if tid and tid in sess.turn_idx_by_key:
-            cur = sess.turns[sess.turn_idx_by_key[tid]]
+            idx = sess.turn_idx_by_key[tid]
+            cur = sess.turns[idx]
             cur.start_ts = cur.start_ts or ts
-            return cur
-        if tid or cur is None or cur.end_ts != cur.start_ts:
+            return idx, cur
+        if tid or cur is None:
             cur = Turn("codex", sess.session_id, str(path), ln, turn_key=tid, start_ts=ts, end_ts=ts)
             sess.turns.append(cur)
+            idx = len(sess.turns) - 1
             if tid:
-                sess.turn_idx_by_key[tid] = len(sess.turns) - 1
+                sess.turn_idx_by_key[tid] = idx
+            return idx, cur
+        return len(sess.turns) - 1, cur
+
+    def user_turn(ts: dt.datetime | None, ln: int) -> Turn:
+        nonlocal cur
+        if cur is None or (cur.turn_key is None and cur.has_any_usage):
+            cur = Turn("codex", sess.session_id, str(path), ln, start_ts=ts, end_ts=ts)
+            sess.turns.append(cur)
         return cur
 
-    for ln, entry in stream_jsonl(path, ctx.diag):
+    for ln, entry in stream_jsonl(path, ctx, root_key, provider="codex"):
         pl = entry.get("payload")
         if not isinstance(pl, dict):
             continue
         etype, ts = entry.get("type"), parse_ts(entry.get("timestamp"))
-        if etype == "session_meta":
-            if not seen_meta:
-                seen_meta = True
-                sess.session_id = pl.get("id") or pl.get("session_id") or sess.session_id
-                src = pl.get("source")
-                if isinstance(src, dict) and isinstance(src.get("subagent"), dict):
-                    sess.is_subagent, sess.child_id = True, sess.session_id
-                    ts_info = src["subagent"].get("thread_spawn")
-                    if isinstance(ts_info, dict) and isinstance(ts_info.get("parent_thread_id"), str):
-                        sess.parent_session_id = ts_info["parent_thread_id"]
+        if etype == "session_meta" and not seen_meta:
+            seen_meta = True
+            sess.session_id = pl.get("id") or pl.get("session_id") or sess.session_id
+            forked_from_id = pl.get("forked_from_id") if isinstance(pl.get("forked_from_id"), str) else None
+            fork_ts = parse_ts(pl.get("timestamp")) or ts
+            hb = pl.get("history_base") if isinstance(pl.get("history_base"), dict) else {}
+            replay_end_line = next((c for c in (pl.get("subagent_history_start_ordinal"), pl.get("forked_from_ordinal_exclusive"), hb.get("end_ordinal_exclusive")) if type(c) is int and c > 0), None)
+            src = pl.get("source")
+            if isinstance(src, dict) and isinstance(src.get("subagent"), dict):
+                sess.is_subagent, sess.child_id = True, sess.session_id
+                ts_info = src["subagent"].get("thread_spawn")
+                if isinstance(ts_info, dict) and isinstance(ts_info.get("parent_thread_id"), str):
+                    sess.parent_session_id = ts_info["parent_thread_id"]
         elif etype == "turn_context":
             tid = pl.get("turn_id") if isinstance(pl.get("turn_id"), str) and pl.get("turn_id") else None
+            _, t = ensure_turn(tid, ts, ln)
             if isinstance(pl.get("model"), str) and pl["model"]:
-                current_model = pl["model"]
-                if tid:
-                    model_by_turn[tid] = current_model
-            ensure_turn(tid, ts, ln)
+                t.turn_model = pl["model"]
         elif etype == "event_msg":
             ev = pl.get("type")
             if ev == "task_started":
                 ensure_turn(pl.get("turn_id") if isinstance(pl.get("turn_id"), str) else None, ts, ln)
             elif ev == "user_message":
-                if cur is None or cur.has_window_usage or cur.launch_bead or cur.fixed_ids:
-                    cur = Turn("codex", sess.session_id, str(path), ln, start_ts=ts, end_ts=ts)
-                    sess.turns.append(cur)
-                apply_task_text(cur, pl.get("message") if isinstance(pl.get("message"), str) else "", ctx)
+                apply_task_text(user_turn(ts, ln), pl.get("message") if isinstance(pl.get("message"), str) else "", ctx)
             elif ev == "item_completed" and isinstance(pl.get("item"), dict) and isinstance(pl["item"].get("agent_thread_id"), str):
                 t_idx = sess.turn_idx_by_key.get(pl.get("turn_id")) if isinstance(pl.get("turn_id"), str) else None
-                t_idx = t_idx if t_idx is not None else (len(sess.turns) - 1 if sess.turns else None)
                 if t_idx is not None:
                     sess.subagent_turn_by_child[pl["item"]["agent_thread_id"]] = t_idx
             elif ev == "token_count" and isinstance(pl.get("info"), dict):
                 tot, last = pl["info"].get("total_token_usage"), pl["info"].get("last_token_usage")
-                delta, dkey = None, None
+                replayed = bool(forked_from_id) and ((replay_end_line is not None and ln <= replay_end_line) or (fork_ts is not None and ts is not None and ts < fork_ts))
+                delta, dkey, state = None, f"tc:{path}:{ln}", "valid"
                 if isinstance(tot, dict):
-                    nt = {k: int(tot.get(k, 0) or 0) for k in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens")}
-                    if prev_total == nt:
-                        continue
-                    delta = (last if isinstance(last, dict) else nt) if (prev_total is None or any(nt[k] < prev_total[k] for k in nt)) else {k: nt[k] - prev_total[k] for k in nt}
-                    prev_total = nt
-                    dkey = f"tc:{sess.session_id}:{entry.get('timestamp')}:{nt['input_tokens']}:{nt['output_tokens']}:{nt['cached_input_tokens']}"
+                    if not _valid_codex_usage(tot):
+                        state = "invalid"
+                    else:
+                        nt = {k: int(tot.get(k, 0) or 0) for k in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens")}
+                        if prev_total == nt:
+                            continue
+                        if prev_total is None or any(nt[k] < prev_total[k] for k in nt):
+                            delta = last if (isinstance(last, dict) and _valid_codex_usage(last)) else nt
+                        else:
+                            delta = {k: nt[k] - prev_total[k] for k in nt}
+                            if delta["cached_input_tokens"] + delta["cache_write_input_tokens"] > delta["input_tokens"]:
+                                state = "invalid"
+                        prev_total, dkey = nt, f"tc:{entry.get('timestamp')}:{nt['input_tokens']}:{nt['output_tokens']}:{nt['cached_input_tokens']}"
                 elif isinstance(last, dict):
-                    delta, dkey = last, f"tcl:{sess.session_id}:{ln}"
-                if delta is not None:
-                    t = cur or ensure_turn(None, ts, ln)
-                    if ts is not None and (t.end_ts is None or ts > t.end_ts):
-                        t.end_ts = ts
-                    tc_recs.append((t, dkey or f"tc:{path}:{ln}", model_by_turn.get(t.turn_key or "", current_model), delta, ts))
+                    state, delta, dkey = ("valid" if _valid_codex_usage(last) else "invalid"), last, f"tcl:{sess.session_id}:{ln}"
+                else:
+                    continue
+                if replayed:
+                    continue
+                t_idx, t = ensure_turn(None, ts, ln)
+                t.has_any_usage = True
+                if ts is not None and (t.end_ts is None or ts > t.end_ts):
+                    t.end_ts = ts
+                tc_by_turn[t_idx].append((dkey, t.turn_model, delta, ts, state))
         elif etype == "response_item":
             rt = pl.get("type")
             if rt == "message" and pl.get("role") == "user" and isinstance(pl.get("content"), list):
-                t = cur or ensure_turn(None, ts, ln)
                 text = "\n".join(b.get("text", "") for b in pl["content"] if isinstance(b, dict) and b.get("type") in ("input_text", "text") and isinstance(b.get("text"), str))
-                apply_task_text(t, text, ctx)
+                apply_task_text(user_turn(ts, ln), text, ctx)
             elif rt in ("custom_tool_call", "function_call"):
-                t = cur or ensure_turn(None, ts, ln)
+                t_idx, t = ensure_turn(None, ts, ln)
                 cmd = _extract_codex_cmd(pl.get("name"), pl.get("input") if rt == "custom_tool_call" else pl.get("arguments"))
                 if cmd:
                     t.bd_ids.update(extract_bd_write_items(cmd, ctx.id_re, ctx.allowed))
                 if rt == "function_call" and pl.get("name") in ("spawn_agent", "delegate_task") and isinstance(pl.get("call_id"), str):
-                    spawn_turn[pl["call_id"]] = sess.turns.index(t)
+                    spawn_turn[pl["call_id"]] = t_idx
             elif rt == "function_call_output" and pl.get("call_id") in spawn_turn and isinstance(pl.get("output"), str) and pl["output"].strip().startswith("{"):
                 try:
-                    cid = json.loads(pl["output"]).get("agent_id") or json.loads(pl["output"]).get("thread_id") or json.loads(pl["output"]).get("childThreadId")
+                    od = json.loads(pl["output"])
+                    cid = od.get("agent_id") or od.get("thread_id") or od.get("childThreadId")
                     if isinstance(cid, str) and cid:
                         sess.subagent_turn_by_child[cid] = spawn_turn[pl["call_id"]]
                 except ValueError:
                     pass
         elif etype == "token_usage_record":
-            has_tur = True
-            t = ensure_turn(pl.get("turn_id") if isinstance(pl.get("turn_id"), str) and pl.get("turn_id") else None, ts, ln)
+            tid = pl.get("turn_id") if isinstance(pl.get("turn_id"), str) and pl.get("turn_id") else None
+            t_idx, t = ensure_turn(tid, ts, ln)
+            t.has_any_usage = True
             if ts is not None and (t.end_ts is None or ts > t.end_ts):
                 t.end_ts = ts
-            usage = pl.get("usage")
+            usage, rid = pl.get("usage"), str(pl.get("response_id") or f"{path}:{ln}")
+            model = str(pl.get("model") or t.turn_model or "unknown")
+            slot = tur_by_turn[t_idx].setdefault(rid, {"first_ts": ts, "turn": t, "state": "empty", "usage": None, "model": model, "total": -1})
             if not isinstance(usage, dict) or not usage:
-                if ctx.in_window(ts):
-                    ctx.diag["replies_without_usage"] += 1
                 continue
-            rid = str(pl.get("response_id") or f"{path}:{ln}")
-            tur_recs.append((t, rid, str(pl.get("model") or model_by_turn.get(t.turn_key or "", current_model) or "unknown"), usage, ts))
+            if not _valid_codex_usage(usage):
+                if slot["state"] != "valid":
+                    slot["state"] = "invalid"
+                continue
+            tot = int(usage["input_tokens"]) + int(usage["output_tokens"])
+            if slot["state"] != "valid" or tot > slot["total"]:
+                slot.update(state="valid", usage=usage, model=model, total=tot)
 
-    for t, rid, model, raw_u, ts in (tur_recs if has_tur else tc_recs):
-        if ctx.in_window(ts) and ("codex", rid) not in ctx.seen_replies:
-            ctx.seen_replies.add(("codex", rid))
-            record_usage(
-                t, model, normalized_record("codex", model, raw_u, codex=True),
-                ctx, per_request=has_tur, root_key=root_key,
-            )
-    for t in sess.turns:
+    for t_idx, t in enumerate(sess.turns):
         t.session_id = sess.session_id
+        if t_idx in tur_by_turn:
+            for rid, info in tur_by_turn[t_idx].items():
+                _emit_reply("codex", rid, info, ctx, root_key, sess, codex=True)
+        else:
+            for dkey, t_model, delta, ts, state in tc_by_turn.get(t_idx, ()):
+                if state == "valid" and delta is not None and ctx.in_window(ts) and _counts_for_own_session(sess):
+                    ctx.read_window_sids["codex"].add(sess.session_id)
+                own_key = ("codex", f"{sess.session_id}:{dkey}")
+                parent_key = ("codex", f"{forked_from_id}:{dkey}") if forked_from_id else None
+                if own_key in ctx.seen_replies or (parent_key and parent_key in ctx.seen_replies):
+                    continue
+                ctx.seen_replies.add(own_key)
+                if not ctx.in_window(ts):
+                    continue
+                if state != "valid" or delta is None:
+                    ctx.add_gap("invalid_usage_parts", "missing_usage", 1, None, "reply has negative or inconsistent token counts", provider="codex")
+                else:
+                    m = t_model or "unknown"
+                    record_usage(t, m, normalized_record("codex", m, delta, codex=True), ctx, per_request=False, root_key=root_key)
         finalize_turn_direct_evidence(t)
     return sess
 
 
 def default_roots() -> tuple[list[Path], set[str]]:
-    """Return (roots, strict_root_strs): ~/.claude, ~/.codex, and $CLAUDE_CONFIG_DIR / $CODEX_HOME if set."""
-    candidates: list[tuple[Path, bool]] = [
-        (Path.home() / ".claude", False),
-        (Path.home() / ".codex", False),
-    ]
-    for env_var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
-        val = os.environ.get(env_var, "").strip()
-        if val:
-            candidates.append((Path(val).expanduser(), True))
-    roots: list[Path] = []
-    strict_set: set[str] = set()
-    seen: set[str] = set()
-    for p, is_strict in candidates:
+    cands = [(Path.home() / ".claude", False), (Path.home() / ".codex", False)]
+    for env in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        if os.environ.get(env, "").strip():
+            cands.append((Path(os.environ[env].strip()).expanduser(), True))
+    roots, strict_set, seen = [], set(), set()
+    for p, is_s in cands:
         key = os.path.realpath(p) if p.exists() else str(p)
-        if key in seen:
-            continue
-        seen.add(key)
-        if is_strict or p.is_dir():
+        if key not in seen and (is_s or p.is_dir()):
+            seen.add(key)
             roots.append(p)
-            if is_strict:
+            if is_s:
                 strict_set.add(str(p))
     return roots, strict_set
 
 
-def discover_files(
-    roots: list[Path],
-    since: dt.datetime,
-    *,
-    strict_roots: set[str] | None = None,
-) -> tuple[list[tuple[Path, str]], list[tuple[Path, str]], dict[str, dict]]:
-    claude: list[tuple[Path, str]] = []
-    codex: list[tuple[Path, str]] = []
-    seen: set[str] = set()
+def discover_files(roots: list[Path], since: dt.datetime, *, strict_roots: set[str] | None = None):
+    claude, codex, seen, root_stats = [], [], set(), {}
     since_ts = since.timestamp()
     use_mtime = since_ts < dt.datetime.now(dt.timezone.utc).timestamp() - 60
-    root_stats: dict[str, dict] = {}
 
-    def add(p: Path, root_str: str, dst: list[tuple[Path, str]], *, force: bool = False) -> bool:
+    def add(p: Path, rstr: str, dst: list, *, force: bool = False) -> bool:
         rp = os.path.realpath(p)
         if rp in seen:
             return False
@@ -647,47 +698,37 @@ def discover_files(
             except OSError:
                 return False
         seen.add(rp)
-        dst.append((p, root_str))
+        dst.append((p, rstr))
         return True
 
     for root in roots:
-        rstr = str(root)
-        is_strict = strict_roots is None or rstr in strict_roots
+        rstr, is_s = str(root), (strict_roots is None or str(root) in strict_roots)
         if not root.is_dir():
-            if is_strict:
+            if is_s:
                 raise RuntimeError(f"log root does not exist or is not a directory: {root}")
             continue
-        root_stats[rstr] = {"root": rstr, "files_read": 0, "tokens": 0}
-        found_any = 0
-
+        root_stats[rstr], found = {"root": rstr, "files_read": 0, "tokens": 0}, 0
         proj = root if root.name == "projects" and not (root / "projects").is_dir() else root / "projects"
         if proj.is_dir():
             for pat in ("*/*.jsonl", "*/*/subagents/*.jsonl", "*/subagents/*.jsonl"):
                 for p in sorted(proj.glob(pat)):
-                    found_any += 1
+                    found += 1
                     if add(p, rstr, claude) and p.parent.name == "subagents":
-                        parent_log = p.parent.parent.with_suffix(".jsonl")
-                        if parent_log.is_file():
-                            add(parent_log, rstr, claude, force=True)
-
-        cdir = root if root.name == "sessions" and not (root / "sessions").is_dir() else root / "sessions"
-        if cdir.is_dir():
-            for p in sorted(cdir.glob("*/*/*/*.jsonl")):
-                found_any += 1
-                add(p, rstr, codex)
-
-        adir = root if root.name == "archived_sessions" and not (root / "archived_sessions").is_dir() else root / "archived_sessions"
-        if adir.is_dir():
-            for pat in ("*.jsonl", "*/*/*/*.jsonl"):
-                for p in sorted(adir.glob(pat)):
-                    found_any += 1
-                    add(p, rstr, codex)
-
-        if is_strict and found_any == 0:
+                        plog = p.parent.parent.with_suffix(".jsonl")
+                        if plog.is_file():
+                            add(plog, rstr, claude, force=True)
+        for sub, pats in (("sessions", ("*/*/*/*.jsonl",)), ("archived_sessions", ("*.jsonl", "*/*/*/*.jsonl"))):
+            cdir = root if root.name == sub and not (root / sub).is_dir() else root / sub
+            if cdir.is_dir():
+                for pat in pats:
+                    for p in sorted(cdir.glob(pat)):
+                        found += 1
+                        add(p, rstr, codex)
+        if is_s and found == 0:
             raise RuntimeError(f"log root holds no logs: {root}")
 
-    claude.sort(key=lambda item: ("/subagents/" in item[0].as_posix() or item[0].name.startswith("agent-"), str(item[0])))
-    codex.sort(key=lambda item: str(item[0]))
+    claude.sort(key=lambda x: ("/subagents/" in x[0].as_posix() or x[0].name.startswith("agent-"), str(x[0])))
+    codex.sort(key=lambda x: str(x[0]))
     return claude, codex, root_stats
 
 
@@ -695,45 +736,39 @@ def resolve_sessions(sessions: list[SessionData], ext_parent_links: dict[str, tu
     by_sid: dict[str, list[SessionData]] = collections.defaultdict(list)
     for s in sessions:
         by_sid[s.session_id].append(s)
-        sticky: str | None = None
+        sticky = sticky_sid = None
         for i, t in enumerate(s.turns):
+            if sticky is not None and t.session_id != sticky_sid:
+                sticky = sticky_sid = None
             if t.incomplete:
                 t.final_label = t.final_source = "incomplete"
-                continue
-            if t.direct_label is not None:
+            elif t.direct_label is not None:
                 t.final_label, t.final_source = t.direct_label, t.direct_source or "direct"
                 if i == 0 and t.direct_source == "launch_line" and t.final_label != "several":
-                    sticky = t.final_label
+                    sticky, sticky_sid = t.final_label, t.session_id
                 elif sticky is not None and t.final_label != sticky:
-                    sticky = None
+                    sticky = sticky_sid = None
             elif sticky is not None and i > 0:
                 t.final_label, t.final_source = sticky, "via_launch_line_later_turn"
-            elif i > 0 and s.turns[i - 1].final_label not in ("several", "unassigned", "incomplete") and s.turns[i - 1].end_ts and t.start_ts and 0 <= (t.start_ts - s.turns[i - 1].end_ts).total_seconds() <= INHERIT_WINDOW_SECONDS:
+            elif (
+                i > 0 and s.turns[i - 1].session_id == t.session_id and s.turns[i - 1].provider == t.provider
+                and s.turns[i - 1].final_label not in ("several", "unassigned", "incomplete")
+                and s.turns[i - 1].end_ts and t.start_ts
+                and 0 <= (t.start_ts - s.turns[i - 1].end_ts).total_seconds() <= INHERIT_WINDOW_SECONDS
+            ):
                 t.final_label, t.final_source = s.turns[i - 1].final_label, "five_min_rule"
             else:
                 t.final_label = t.final_source = "unassigned"
 
-    by_child, by_uuid, by_key = {}, {}, {}
-    for s in sessions:
-        for cid, idx in s.subagent_turn_by_child.items():
-            if 0 <= idx < len(s.turns):
-                by_child[(s.session_id, cid)] = s.turns[idx]
-        for uid, idx in s.uuid_to_turn.items():
-            if 0 <= idx < len(s.turns):
-                by_uuid[(s.session_id, uid)] = s.turns[idx]
-        for tk, idx in s.turn_idx_by_key.items():
-            if 0 <= idx < len(s.turns):
-                by_key[(s.session_id, tk)] = s.turns[idx]
-
-    ext = ext_parent_links or {}
-    cache: dict[int, str | None] = {}
+    by_child = {(s.session_id, cid): s.turns[idx] for s in sessions for cid, idx in s.subagent_turn_by_child.items() if 0 <= idx < len(s.turns)}
+    by_uuid = {(s.session_id, uid): s.turns[idx] for s in sessions for uid, idx in s.uuid_to_turn.items() if 0 <= idx < len(s.turns)}
+    by_key = {(s.session_id, tk): s.turns[idx] for s in sessions for tk, idx in s.turn_idx_by_key.items() if 0 <= idx < len(s.turns)}
+    ext, cache = ext_parent_links or {}, {}
 
     def parent_item(s: SessionData, visiting: set[int]) -> str | None:
         key = id(s)
-        if key in cache:
-            return cache[key]
-        if key in visiting:
-            return None
+        if key in cache or key in visiting:
+            return cache.get(key)
         visiting.add(key)
         pt = (
             (by_key.get((s.parent_session_id, s.parent_turn_key)) if s.parent_session_id and s.parent_turn_key else None)
@@ -755,13 +790,12 @@ def resolve_sessions(sessions: list[SessionData], ext_parent_links: dict[str, tu
         return res
 
     for s in sessions:
-        if not (s.is_subagent or s.parent_session_id or s.session_id in ext):
-            continue
-        item = parent_item(s, set())
-        if item:
-            for t in s.turns:
-                if not t.incomplete and t.final_label == "unassigned":
-                    t.final_label, t.final_source = item, "via_parent"
+        if s.is_subagent or s.parent_session_id or s.session_id in ext:
+            item = parent_item(s, set())
+            if item:
+                for t in s.turns:
+                    if not t.incomplete and t.final_label == "unassigned":
+                        t.final_label, t.final_source = item, "via_parent"
 
 
 def check_totals(items: dict, several: dict, unassigned: dict, raw: dict, incomplete: dict | None = None, *, label: str = "overall") -> None:
@@ -773,8 +807,7 @@ def check_totals(items: dict, several: dict, unassigned: dict, raw: dict, incomp
 
 def _new_bucket() -> dict:
     return {"turns": 0, "sessions": set(), "tokens": zero_tokens(), "known_cost": 0.0, "has_unpriced": False,
-            "cost_notes": set(), "models": set(), "via_parent": 0, "launch_line": 0, "launch_later": 0,
-            "by_prov": collections.defaultdict(int)}
+            "cost_notes": set(), "models": set(), "via_parent": 0, "launch_line": 0, "launch_later": 0, "by_prov": collections.defaultdict(int)}
 
 
 def _add_turn(b: dict, t: Turn) -> None:
@@ -800,8 +833,7 @@ def _fin_bucket(b: dict, unlinked_share: float) -> dict:
         "cost_usd": "unknown" if b["has_unpriced"] else round(b["known_cost"], 6),
         "window_unlinked_share": round(unlinked_share, 6), "models": sorted(b["models"]),
         "via_parent_tokens": b["via_parent"], "launch_line_tokens": b["launch_line"],
-        "via_launch_line_later_turn_tokens": b["launch_later"],
-        "by_provider_tokens": dict(sorted(b["by_prov"].items())),
+        "via_launch_line_later_turn_tokens": b["launch_later"], "by_provider_tokens": dict(sorted(b["by_prov"].items())),
     }
     if b["cost_notes"]:
         rec["cost_note"] = "; ".join(sorted(b["cost_notes"]))
@@ -813,19 +845,18 @@ def build_report(
     item_pattern: str = DEFAULT_ITEM_PATTERN, allowed_items: set[str] | None = None,
     uncovered_tokens: int | None = None, uncovered_label: str | None = None,
     neon_usage_path: Path | None = None, t3_state_path: Path | None = None,
-    strict_roots: set[str] | None = None,
-    collect_samples: bool = False,
+    strict_roots: set[str] | None = None, collect_samples: bool = False,
 ) -> dict:
     diag: dict = {
         "files_read": 0, "unreadable_files": 0, "unreadable_lines": 0, "cut_off_lines": 0,
         "files_grew_during_read": 0, "replies_without_usage": 0, "unreadable_launch_lines": 0,
         "unpriced_models": {}, "totals_check": "ok", "neon_status": "not_measured",
         "neon_incomplete_turns": 0, "neon_rows_without_tokens": 0, "neon_data_ends_at": None,
-        "t3_parent_links": "not_used", "t3_log_coverage": {"checked": False}, "short_rate_caveat": False,
+        "t3_parent_links": "not_used", "t3_log_coverage": {"checked": False},
+        "t3_excluded_no_reply_turns": 0, "t3_excluded_no_reply_reason": None,
     }
     ctx = ScanContext(since, until, item_pattern, re.compile(item_pattern), allowed_items, diag)
-    claude_files, codex_files, root_stats = discover_files(roots, since, strict_roots=strict_roots)
-    ctx.root_stats = root_stats
+    claude_files, codex_files, ctx.root_stats = discover_files(roots, since, strict_roots=strict_roots)
     sessions = [parse_claude_file(p, ctx, rk) for p, rk in claude_files] + [parse_codex_file(p, ctx, rk) for p, rk in codex_files]
 
     ext_links: dict[str, tuple[str, str]] = {}
@@ -877,16 +908,14 @@ def build_report(
         check_totals(pi, ps["several"], ps["unassigned"], ctx.raw_totals[p], ps["incomplete"], label=p)
         pt = ctx.raw_totals[p]["total"]
         pu = sum(ps[k]["tokens"]["total"] for k in ("several", "unassigned", "incomplete"))
-        p_all_buckets = list(p_items[p].values()) + list(p_spec[p].values())
-        p_has_unpriced = any(b["has_unpriced"] for b in p_all_buckets)
-        p_notes = set().union(*(b["cost_notes"] for b in p_all_buckets))
-        p_cost = "unknown" if p_has_unpriced else round(sum(b["known_cost"] for b in p_all_buckets), 6)
+        p_all = list(p_items[p].values()) + list(p_spec[p].values())
+        p_unp, p_notes = any(b["has_unpriced"] for b in p_all), set().union(*(b["cost_notes"] for b in p_all))
         by_provider[p] = {
             "status": "measured", "total_tokens": pt,
-            "cost_usd": p_cost,
-            "cost_complete": not p_has_unpriced and not p_notes,
-            "linked_share": round((pt - pu) / pt, 6) if pt else 0.0,
-            "unlinked_share": round(pu / pt, 6) if pt else 0.0,
+            "cost_usd": "unknown" if p_unp else round(sum(b["known_cost"] for b in p_all), 6),
+            "cost_complete": not p_unp and not p_notes and None not in ctx.provider_gaps and p not in ctx.provider_gaps,
+            "window_unlinked_share": round(unlinked_share, 6),
+            "linked_share": round((pt - pu) / pt, 6) if pt else 0.0, "unlinked_share": round(pu / pt, 6) if pt else 0.0,
             "breakdown": p_bd[p], "totals_check": "ok",
         }
         if p_notes:
@@ -902,17 +931,17 @@ def build_report(
         desc = "Neon (not measured), other providers and other machines" if diag["neon_status"] == "not_measured" else "other providers and other machines"
         uncovered = {"description": desc, "tokens": None, "share": None, "status": "unknown", "source": None}
     else:
-        desc = uncovered_label or "other providers and other machines"
         whole = tot_n + uncovered_tokens
-        uncovered = {"description": desc, "tokens": uncovered_tokens, "share": round(uncovered_tokens / whole, 6) if whole else 0.0,
-                     "status": "supplied", "source": "supplied_not_measured"}
+        uncovered = {"description": uncovered_label or "other providers and other machines", "tokens": uncovered_tokens,
+                     "share": round(uncovered_tokens / whole, 6) if whole else 0.0, "status": "supplied", "source": "supplied_not_measured"}
 
+    gaps_list = sorted(ctx.gaps.values(), key=lambda g: (0 if g["severity"] == "missing_usage" else 1, g["kind"]))
     diag["unpriced_models"] = dict(sorted(ctx.unpriced_models.items()))
     out = {
         "window": {"since": since.isoformat(), "until": until.isoformat() if until else None},
-        "roots": list(ctx.root_stats.values()),
-        "uncovered": uncovered, "linked_share": round(linked_share, 6), "unlinked_share": round(unlinked_share, 6),
-        "cost_complete": not all_tot["has_unpriced"] and not all_tot["cost_notes"],
+        "roots": list(ctx.root_stats.values()), "gaps": gaps_list, "uncovered": uncovered,
+        "linked_share": round(linked_share, 6), "unlinked_share": round(unlinked_share, 6),
+        "cost_complete": len(gaps_list) == 0 and not all_tot["has_unpriced"] and not all_tot["cost_notes"],
         "price_notes": ctx.price_notes, "pricing_caveats": sorted(ctx.pricing_caveats), "by_provider": by_provider,
         "items": items_fin, "several": spec_fin["several"], "unassigned": spec_fin["unassigned"],
         "incomplete": spec_fin["incomplete"], "total": _fin_bucket(all_tot, unlinked_share), "diagnostics": diag,
@@ -937,8 +966,15 @@ def _first_line(report: dict) -> str:
 
 
 def format_text(report: dict, *, item_filter: str | None = None) -> str:
-    lines, unl = [_first_line(report)], f"{report['unlinked_share'] * 100:.1f}%"
-    diag = report["diagnostics"]
+    lines, unl, diag = [_first_line(report)], f"{report['unlinked_share'] * 100:.1f}%", report["diagnostics"]
+    if not report["gaps"]:
+        lines.append("Gaps: none")
+    else:
+        lines.append("Gaps:")
+        for g in report["gaps"]:
+            tok_part = f", {g['tokens']:,} tokens" if g["tokens"] is not None else ""
+            lines.append(f"  - {g['message']} ({g['count']}x{tok_part}; {g['kind']})")
+
     if item_filter is not None:
         rec = report["items"].get(item_filter)
         if rec is None:
@@ -950,58 +986,43 @@ def format_text(report: dict, *, item_filter: str | None = None) -> str:
                 f"  Tokens: total={t['total']:,} (in={t['input']:,} out={t['output']:,} cache_rd={t['cache_read']:,} cache_wr={t['cache_creation']:,})",
                 f"  By provider: {', '.join(f'{k}={v:,}' for k, v in rec['by_provider_tokens'].items())}",
                 f"  Cost: {_fmt_cost(rec['cost_usd'], rec.get('cost_note'))} (window unlinked share: {unl})",
+                f"  Via parent: {rec['via_parent_tokens']:,} tokens | Via launch line, later turn: {rec['via_launch_line_later_turn_tokens']:,} tokens",
             ]
-            if rec["via_parent_tokens"]:
-                lines.append(f"  Via parent: {rec['via_parent_tokens']:,} tokens")
-            if rec["via_launch_line_later_turn_tokens"]:
-                lines.append(f"  Via launch line, later turn: {rec['via_launch_line_later_turn_tokens']:,} tokens")
     else:
-        lines += ["", f"{'Item':<22} {'Turns':>5} {'Sess':>4} {'Input':>9} {'Output':>9} {'CacheRd':>10} {'CacheWr':>9} {'Cost':>10} {'Unlinked':>8}  Models"]
-        for name, rec in report["items"].items():
+        lines += ["", f"{'Item':<20} {'Turns':>5} {'Sess':>4} {'Input':>9} {'Output':>9} {'CacheRd':>10} {'CacheWr':>9} {'ViaPar':>9} {'LnLater':>9} {'Cost':>10} {'Unlinked':>8}  Models"]
+        rows = list(report["items"].items()) + [(k, report[k]) for k in ("several", "unassigned", "incomplete", "total") if k != "incomplete" or report[k]["turns"] or report[k]["tokens"]["total"]]
+        for name, rec in rows:
             t = rec["tokens"]
-            ptag = " [" + ",".join(f"{k}:{v}" for k, v in rec["by_provider_tokens"].items()) + "]" if rec["by_provider_tokens"] else ""
-            lines.append(f"{name:<22} {rec['turns']:>5} {rec['sessions']:>4} {t['input']:>9,} {t['output']:>9,} {t['cache_read']:>10,} {t['cache_creation']:>9,} {_fmt_cost(rec['cost_usd'], rec.get('cost_note')):>10} {unl:>8}  {','.join(rec['models'])}{ptag}")
-        for label in ("several", "unassigned", "incomplete", "total"):
-            rec = report[label]
-            if label == "incomplete" and rec["turns"] == 0 and rec["tokens"]["total"] == 0:
-                continue
-            t = rec["tokens"]
-            lines.append(f"{label:<22} {rec['turns']:>5} {rec['sessions']:>4} {t['input']:>9,} {t['output']:>9,} {t['cache_read']:>10,} {t['cache_creation']:>9,} {_fmt_cost(rec['cost_usd'], rec.get('cost_note')):>10} {unl:>8}  {','.join(rec['models'])}")
-        lines += ["", f"Linked to one item: {report['linked_share'] * 100:.1f}% | Unlinked: {unl} | Overall cost: {'complete' if report['cost_complete'] else 'incomplete (some tokens have no price or an uncertain one)'}"]
+            ptag = " [" + ",".join(f"{k}:{v}" for k, v in rec["by_provider_tokens"].items()) + "]" if name in report["items"] and rec["by_provider_tokens"] else ""
+            lines.append(f"{name:<20} {rec['turns']:>5} {rec['sessions']:>4} {t['input']:>9,} {t['output']:>9,} {t['cache_read']:>10,} {t['cache_creation']:>9,} {rec['via_parent_tokens']:>9,} {rec['via_launch_line_later_turn_tokens']:>9,} {_fmt_cost(rec['cost_usd'], rec.get('cost_note')):>10} {unl:>8}  {','.join(rec['models'])}{ptag}")
+        lines += ["", f"Linked to one item: {report['linked_share'] * 100:.1f}% | Unlinked: {unl} | Overall cost: {'complete' if report['cost_complete'] else 'incomplete (gaps present)'}"]
         for prov, pdata in report["by_provider"].items():
             if pdata["status"] != "measured":
                 lines.append(f"  Provider {prov}: not measured")
                 continue
             bd = pdata["breakdown"]
-            pcost = _fmt_cost(pdata["cost_usd"], pdata.get("cost_note"))
             lines.append(
-                f"  Provider {prov}: cost={pcost} linked={pdata['linked_share'] * 100:.1f}% unlinked={pdata['unlinked_share'] * 100:.1f}% "
+                f"  Provider {prov}: cost={_fmt_cost(pdata['cost_usd'], pdata.get('cost_note'))} (window unlinked: {unl}) "
+                f"linked={pdata['linked_share'] * 100:.1f}% unlinked={pdata['unlinked_share'] * 100:.1f}% "
                 f"(one_item={bd['one_item']:,}, via_parent={bd['via_parent']:,}, several={bd['several']:,}, "
-                f"unassigned={bd['unassigned']:,}, incomplete={bd['incomplete']:,}, "
-                f"launch_line={bd['launch_line']:,}, via_launch_line_later_turn={bd['via_launch_line_later_turn']:,})"
+                f"unassigned={bd['unassigned']:,}, incomplete={bd['incomplete']:,}, launch_line={bd['launch_line']:,}, via_launch_line_later_turn={bd['via_launch_line_later_turn']:,})"
             )
     for model, meta in sorted(report["price_notes"].items()):
         lines.append(f"Price note ({model}): {meta['label']} — {meta['source']} ({meta['date']})")
-    for caveat in report.get("pricing_caveats", ()):
-        lines.append(f"Pricing caveat: {caveat}")
     if report.get("roots"):
         lines.append("Roots read:")
-        for rs in report["roots"]:
-            lines.append(f"  {rs['root']}: files={rs['files_read']} tokens={rs['tokens']:,}")
+        lines += [f"  {rs['root']}: files={rs['files_read']} tokens={rs['tokens']:,}" for rs in report["roots"]]
     cov = diag.get("t3_log_coverage", {})
     if cov.get("checked"):
-        parts = []
-        for p in ("claude", "codex"):
-            pc = cov.get(p, {})
-            parts.append(f"{p}={pc.get('missing_sessions', 0)}/{pc.get('t3_sessions', 0)} missing")
-        lines.append("T3 log coverage: " + ", ".join(parts))
+        parts = [f"{p}={cov[p]['missing_sessions']}/{cov[p]['t3_sessions']} missing" for p in ("claude", "codex")]
+        excl = f" (excluded {diag['t3_excluded_no_reply_turns']} no-reply turns: {diag['t3_excluded_no_reply_reason']})" if diag.get("t3_excluded_no_reply_turns") else ""
+        lines.append("T3 log coverage: " + ", ".join(parts) + excl)
     if diag.get("neon_data_ends_at") and diag.get("neon_ended_before_window"):
         lines.append(f"Neon usage file ends before window at: {diag['neon_data_ends_at']}")
     lines.append(
         f"Diagnostics: files_read={diag['files_read']} unreadable_lines={diag['unreadable_lines']} (cut_off={diag['cut_off_lines']}) "
         f"grew={diag['files_grew_during_read']} replies_without_usage={diag['replies_without_usage']} "
-        f"unreadable_launch_lines={diag['unreadable_launch_lines']} neon={diag['neon_status']} "
-        f"neon_incomplete={diag['neon_incomplete_turns']} totals_check={diag['totals_check']}"
+        f"unreadable_launch_lines={diag['unreadable_launch_lines']} neon={diag['neon_status']} neon_incomplete={diag['neon_incomplete_turns']} totals_check={diag['totals_check']}"
     )
     if diag["unpriced_models"]:
         lines.append("Models without a price: " + ", ".join(f"{m} ({tok:,} tokens, cost unknown)" for m, tok in diag["unpriced_models"].items()))
@@ -1021,7 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--uncovered-label", default=None)
     ap.add_argument("--neon-usage", type=Path, default=None)
     ap.add_argument("--t3-state", type=Path, default=None)
-    ap.add_argument("--allow-missing-logs", action="store_true", help="Exit 0 even if T3 reports sessions without local logs")
+    ap.add_argument("--allow-gaps", action="store_true", help="Exit 0 even when missing-usage gaps are present")
     args = ap.parse_args(argv)
     try:
         since = parse_cli_bound(args.since)
@@ -1044,10 +1065,7 @@ def main(argv: list[str] | None = None) -> int:
             allowed = {ln.strip() for ln in args.items.read_text(encoding="utf-8").splitlines() if ln.strip()}
         except OSError as exc:
             ap.error(f"cannot read --items file: {exc}")
-    if args.roots:
-        roots, strict_roots = args.roots, {str(r) for r in args.roots}
-    else:
-        roots, strict_roots = default_roots()
+    roots, strict_roots = (args.roots, {str(r) for r in args.roots}) if args.roots else default_roots()
     try:
         report = build_report(
             roots=roots, since=since, until=until, strict_roots=strict_roots,
@@ -1059,30 +1077,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.as_json:
         out = report if args.item is None else {
-            "window": report["window"], "roots": report["roots"], "uncovered": report["uncovered"],
-            "linked_share": report["linked_share"], "unlinked_share": report["unlinked_share"],
-            "cost_complete": report["cost_complete"], "price_notes": report["price_notes"],
-            "pricing_caveats": report["pricing_caveats"], "item_id": args.item,
-            "item": report["items"].get(args.item), "diagnostics": report["diagnostics"],
+            "window": report["window"], "roots": report["roots"], "gaps": report["gaps"],
+            "uncovered": report["uncovered"], "linked_share": report["linked_share"],
+            "unlinked_share": report["unlinked_share"], "cost_complete": report["cost_complete"],
+            "price_notes": report["price_notes"], "pricing_caveats": report["pricing_caveats"],
+            "item_id": args.item, "item": report["items"].get(args.item), "diagnostics": report["diagnostics"],
         }
         print(json.dumps(out, indent=2))
     else:
         print(format_text(report, item_filter=args.item))
-    cov = report["diagnostics"].get("t3_log_coverage", {})
-    if cov.get("checked") and not args.allow_missing_logs:
-        missing_summary = [
-            f"{p}: {cov[p]['missing_sessions']}/{cov[p]['t3_sessions']} missing"
-            for p in ("claude", "codex")
-            if cov.get(p, {}).get("missing_sessions", 0) > 0
-        ]
-        if missing_summary:
-            print(
-                "ERROR: T3 recorded sessions in window with no log in configured roots ("
-                + ", ".join(missing_summary)
-                + "); pass --roots for all config folders or --allow-missing-logs",
-                file=sys.stderr,
-            )
-            return 1
+    missing = [g for g in report["gaps"] if g["severity"] == "missing_usage"]
+    if missing and not args.allow_gaps:
+        print("ERROR: missing-usage gaps detected (" + ", ".join(f"{g['kind']}={g['count']}" for g in missing) + "); pass --allow-gaps to exit 0", file=sys.stderr)
+        return 1
     return 0
 
 

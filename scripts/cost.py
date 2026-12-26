@@ -49,6 +49,18 @@ PRICING = {
         "cache_read": 1.0e-6,
         "cache_create": 12.5e-6,
     },
+    "claude-opus-5-6": {
+        "input": 4.0e-6,
+        "output": 20.0e-6,
+        "cache_read": 0.20e-6,
+        "cache_create": 5.0e-6,
+    },
+    "claude-opus-5-5": {
+        "input": 4.0e-6,
+        "output": 20.0e-6,
+        "cache_read": 0.20e-6,
+        "cache_create": 5.0e-6,
+    },
     "claude-opus-5": {
         "input": 5.0e-6,
         "output": 25.0e-6,
@@ -84,6 +96,18 @@ PRICING = {
         "output": 75.0e-6,
         "cache_read": 1.5e-6,
         "cache_create": 18.75e-6,
+    },
+    "claude-sonnet-5-6": {
+        "input": 2.0e-6,
+        "output": 10.0e-6,
+        "cache_read": 0.10e-6,
+        "cache_create": 2.50e-6,
+    },
+    "claude-sonnet-5-5": {
+        "input": 2.0e-6,
+        "output": 10.0e-6,
+        "cache_read": 0.10e-6,
+        "cache_create": 2.50e-6,
     },
     "claude-sonnet-5": {
         "input": 2.0e-6,

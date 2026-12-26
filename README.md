@@ -92,15 +92,24 @@ What it covers:
 - Default roots `~/.claude`, `~/.codex`, plus `$CLAUDE_CONFIG_DIR` and `$CODEX_HOME`
   if set (all roots read are printed with file and token counts; empty or missing
   explicit roots error). With `--t3-state`, checks that every Claude/Codex session
-  with a T3 turn in the window has a local log and exits 1 unless `--allow-missing-logs`
-  is passed; without `--t3-state`, line 1 states that log coverage was not checked.
-- Per-turn attribution (launch line, fixed task forms, tracker write commands, 5-minute
-  same-session follow-up, and recorded parent links shown separately as `via parent`).
+  with a T3 turn touching the window has usage read from local logs and exits 1 on
+  missing-usage gaps unless `--allow-gaps` is passed; without `--t3-state`, line 1
+  states that log coverage was not checked.
+- One unified `Gaps:` block right after line 1 (`gaps` in JSON): any gap marks
+  `cost_complete` false; missing-usage gaps exit 1 unless `--allow-gaps` is given.
+- Per-turn attribution: exact launch line, `bead=ID` on the first 2 non-empty lines
+  (3 if line 1 is a role sentence), `bd update|close|comments add ID`, 5-minute
+  same-session same-provider follow-up, and recorded parent turns (`via parent`).
+  A thread started by a valid launch line keeps that item on later turns within the
+  same session ID until evidence for another item appears (shown in its own `LnLater`
+  column).
 - Per-provider linked/unlinked shares, per-provider and overall totals checks, window
-  unlinked share alongside every cost, verified list-price equivalents for exact model
-  names (`gemini-4-neon`, `gpt-6.3-astra` with per-request 272K long-context rates),
-  and explicit diagnostics for unreadable lines, missing usage, incomplete turns, and
-  unpriced models.
+  unlinked share alongside every item and provider cost, verified exact/dated list-price
+  equivalents (`claude-opus-5-6`, `claude-sonnet-5-6`, `gemini-4-neon`, `gpt-6.3-astra`
+  with per-request 272K long-context rates).
+- Database opening: `--neon-usage` and `--t3-state` are opened read-only (`mode=ro`).
+  SQLite may create `-wal` and `-shm` files next to a closed database; the data is
+  never written.
 
 What it does not cover:
 - History before `2026-12-27`, hooks, background jobs, or `metrics.db` (never opened).

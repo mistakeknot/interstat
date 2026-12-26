@@ -320,7 +320,7 @@ def test_acceptance_1_time_and_inheritance_boundaries(tmp_path):
     write_jsonl(
         tmp_path / "projects" / "demo" / "s_two.jsonl",
         [
-            claude_user("Bead: tk-now1", "2026-12-27T02:00:00Z", uuid="u1", session_id="s-two"),
+            claude_user("bead=tk-now1", "2026-12-27T02:00:00Z", uuid="u1", session_id="s-two"),
             claude_asst(
                 "2026-12-27T02:01:00Z",
                 msg_id="m-now",
@@ -329,7 +329,7 @@ def test_acceptance_1_time_and_inheritance_boundaries(tmp_path):
                 output_tokens=30,
                 cache_read=0,
             ),
-            claude_user("builder for tk-other1", "2026-12-27T14:01:00Z", uuid="u2", session_id="s-two"),
+            claude_user("bead=tk-other1", "2026-12-27T14:01:00Z", uuid="u2", session_id="s-two"),
             claude_asst(
                 "2026-12-27T14:02:00Z",
                 msg_id="m-other",
@@ -426,7 +426,10 @@ def test_acceptance_2_nothing_dropped_silently(tmp_path):
         trailing_newline=False,
     )
 
-    data = run_json(tmp_path)
+    # Missing-usage gaps exit 1 without --allow-gaps, and succeed with --allow-gaps
+    bad_proc = run_cli("--since", "2026-12-27", "--roots", str(tmp_path), "--json", check=False)
+    assert bad_proc.returncode == 1
+    data = run_json(tmp_path, "--allow-gaps")
     diag = data["diagnostics"]
     assert diag["files_read"] == 1
     assert diag["unreadable_lines"] == 2  # broken JSON + cut-off last line
@@ -436,6 +439,8 @@ def test_acceptance_2_nothing_dropped_silently(tmp_path):
     assert diag["unpriced_models"]["mystery-model-9"] == 550
     assert data["items"]["wk-err1"]["tokens"]["total"] == 550
     assert data["items"]["wk-err1"]["cost_usd"] == "unknown"
+    assert data["cost_complete"] is False
+    assert {g["kind"] for g in data["gaps"]} >= {"unreadable_line", "reply_without_usage", "unpriced_model"}
     assert diag["totals_check"] == "ok"
 
     # Also test a log that grows while it is read (in-process deterministic growth hook)
@@ -649,14 +654,18 @@ def test_items_allowlist_filters_unknown_ids(tmp_path):
         [
             claude_user("bead=wk-unknown9", "2026-12-27T10:00:00Z", uuid="u1"),
             claude_asst("2026-12-27T10:00:05Z", msg_id="m1", input_tokens=100, output_tokens=0, cache_read=0),
+            # Bare ID in prose does NOT count even when --items is given
             claude_user("Please work on wk-known1", "2026-12-27T10:20:00Z", uuid="u2"),
-            claude_asst("2026-12-27T10:20:05Z", msg_id="m2", input_tokens=200, output_tokens=0, cache_read=0),
+            claude_asst("2026-12-27T10:20:05Z", msg_id="m2", input_tokens=150, output_tokens=0, cache_read=0),
+            # Top-line bead=ID in allowlist counts
+            claude_user("bead=wk-known1", "2026-12-27T10:40:00Z", uuid="u3"),
+            claude_asst("2026-12-27T10:40:05Z", msg_id="m3", input_tokens=200, output_tokens=0, cache_read=0),
         ],
     )
     data = run_json(tmp_path, "--items", str(items_file))
     assert set(data["items"].keys()) == {"wk-known1"}
     assert data["items"]["wk-known1"]["tokens"]["total"] == 200
-    assert data["unassigned"]["tokens"]["total"] == 100
+    assert data["unassigned"]["tokens"]["total"] == 250
 
 
 # --- Acceptance Test 5: No double counting across lines, resumed files, and Codex running totals ---
@@ -775,8 +784,11 @@ def test_acceptance_5_no_double_counting_claude_and_codex(tmp_path):
     )
 
     data = run_json(tmp_path)
-    # Claude: 150 (counted once across 3 lines + 2 files) + 100 = 250
-    assert data["items"]["wk-dedup1"]["tokens"]["total"] == 250
+    # Claude: 150 (counted once across 3 lines + 2 files); s-resumed has a different sessionId
+    # so it does NOT inherit wk-dedup1 (goes to unassigned), total Claude = 150 + 100 = 250.
+    assert data["items"]["wk-dedup1"]["tokens"]["total"] == 150
+    assert data["unassigned"]["tokens"]["total"] == 100
+    assert data["by_provider"]["claude"]["total_tokens"] == 250
     # Codex A: (100+20) + (50+10) = 180
     assert data["items"]["wk-cx1"]["tokens"]["total"] == 180
     # Codex B: running total final = 150+30 = 180 (not 120 + 120 + 180!)
@@ -1221,13 +1233,17 @@ def test_neon_extra_2_errors_and_incomplete_rows_never_zero(tmp_path):
         messages=[("m1", "th-inc", "r1", "2026-12-27T10:00:00Z", "bead=wk-inc1")],
         turn_items=[("ti1", "th-inc", "r1", "nt-run", "command_execution", {"input": "true"})],
     )
-    data = run_json(tmp_path, "--neon-usage", str(inc_neon), "--t3-state", str(inc_t3), "--until", "2026-12-28")
+    # Running/incomplete and tokenless Neon rows produce missing_usage gaps -> exit 1 without --allow-gaps
+    assert run_cli("--since", "2026-12-27", "--roots", str(tmp_path), "--neon-usage", str(inc_neon), "--t3-state", str(inc_t3), "--until", "2026-12-28", check=False).returncode == 1
+    data = run_json(tmp_path, "--neon-usage", str(inc_neon), "--t3-state", str(inc_t3), "--until", "2026-12-28", "--allow-gaps")
     assert "wk-inc1" not in data["items"]  # incomplete turns never added to an item
     assert data["incomplete"]["tokens"]["total"] == 100  # 60 + 40
     assert data["diagnostics"]["neon_incomplete_turns"] == 2
     assert data["diagnostics"]["neon_rows_without_tokens"] == 1
     assert data["diagnostics"]["neon_ended_before_window"] is True
     assert data["diagnostics"]["neon_data_ends_at"] == "2026-12-27T10:02:05Z"
+    assert data["cost_complete"] is False
+    assert {g["kind"] for g in data["gaps"]} >= {"incomplete_turn", "reply_without_usage"}
     assert data["diagnostics"]["totals_check"] == "ok"
 
 
@@ -1299,7 +1315,7 @@ def test_neon_extra_4_parent_links_all_cases(tmp_path):
         threads=[(t, {}) for t in ("p-one", "p-sev", "p-none", "p-late", "child-one", "child-sev", "child-none", "child-miss", "loop-a", "loop-b", "child-own", "child-late", "c-t3-child")],
         messages=[
             ("pm1", "p-one", "rp1", "2026-12-27T10:00:00Z", "bead=wk-p01"),
-            ("pm2", "p-sev", "rp2", "2026-12-27T10:00:00Z", "bead=wk-s01 and Bead: wk-s02"),
+            ("pm2", "p-sev", "rp2", "2026-12-27T10:00:00Z", "bead=wk-s01\nbead=wk-s02"),
             ("pm3", "p-none", "rp3", "2026-12-27T10:00:00Z", "general chat"),
             ("pm4", "p-late", "rl1", "2026-12-27T10:00:00Z", "no bead yet"),
             ("pm5", "p-late", "rl2", "2026-12-27T11:00:00Z", "bead=wk-late1"),
@@ -1624,7 +1640,7 @@ def test_fixes_t3_log_coverage_second_root_left_out_and_missing_session(tmp_path
     # 1. Second root left out -> exits 1 and reports 1/2 claude sessions missing
     fail_proc = run_cli("--since", "2026-12-27", "--roots", str(root_a), "--t3-state", str(t3_db), "--json", check=False)
     assert fail_proc.returncode == 1
-    assert "claude: 1/2 missing" in fail_proc.stderr
+    assert "missing_t3_session_logs=1" in fail_proc.stderr
     fail_data = json.loads(fail_proc.stdout)
     cov = fail_data["diagnostics"]["t3_log_coverage"]
     assert cov["checked"] is True
@@ -1632,8 +1648,8 @@ def test_fixes_t3_log_coverage_second_root_left_out_and_missing_session(tmp_path
     assert cov["claude"]["missing_sessions"] == 1
     assert cov["claude"]["missing_ids"] == ["sess-b"]
 
-    # 2. Same with --allow-missing-logs -> exits 0, still reports missing
-    allow_proc = run_cli("--since", "2026-12-27", "--roots", str(root_a), "--t3-state", str(t3_db), "--allow-missing-logs", "--json")
+    # 2. Same with --allow-gaps -> exits 0, still reports missing
+    allow_proc = run_cli("--since", "2026-12-27", "--roots", str(root_a), "--t3-state", str(t3_db), "--allow-gaps", "--json")
     assert allow_proc.returncode == 0
     assert json.loads(allow_proc.stdout)["diagnostics"]["t3_log_coverage"]["claude"]["missing_sessions"] == 1
 
@@ -1641,6 +1657,7 @@ def test_fixes_t3_log_coverage_second_root_left_out_and_missing_session(tmp_path
     ok_proc = run_cli("--since", "2026-12-27", "--roots", str(root_a), str(root_b), "--t3-state", str(t3_db))
     assert ok_proc.returncode == 0
     assert "log coverage not checked" not in ok_proc.stdout.splitlines()[0]
+    assert ok_proc.stdout.splitlines()[1] == "Gaps: none"
     assert "T3 log coverage: claude=0/2 missing, codex=0/0 missing" in ok_proc.stdout
 
     # 4. A session in T3 without any log on disk (codex-gone-1) -> exits 1
@@ -1660,7 +1677,7 @@ def test_fixes_t3_log_coverage_second_root_left_out_and_missing_session(tmp_path
     )
     gone_proc = run_cli("--since", "2026-12-27", "--roots", str(root_a), str(root_b), "--t3-state", str(t3_gone), "--json", check=False)
     assert gone_proc.returncode == 1
-    assert "codex: 1/1 missing" in gone_proc.stderr
+    assert "missing_t3_session_logs=1" in gone_proc.stderr
     assert json.loads(gone_proc.stdout)["diagnostics"]["t3_log_coverage"]["codex"]["missing_ids"] == ["codex-gone-1"]
 
 
@@ -1745,7 +1762,9 @@ def test_fixes_official_prices_edges_exact_names_and_short_rate_caveat(tmp_path)
     assert data["items"]["wk-tworeq"]["cost_usd"] == pytest.approx(4.0)
     # Neon: 1M*3 + 1M*0.15 + 0.5M*3 + 1M*15 = 19.65
     assert data["items"]["wk-neocc"]["cost_usd"] == pytest.approx(19.65)
-    assert data["cost_complete"] is True
+    # Cache-write duration/price unknown is an uncertain_cost gap -> exits 0, cost_complete False
+    assert data["cost_complete"] is False
+    assert any(g["kind"] == "unknown_cache_write_pricing" and g["severity"] == "uncertain_cost" for g in data["gaps"])
     assert any("30-minute" in c for c in data["pricing_caveats"])
     assert any("cache creation tokens billed at input rate" in c for c in data["pricing_caveats"])
     assert data["price_notes"]["gemini-4-neon"]["source"] == "https://ai.google.dev/gemini-api/docs/pricing"
@@ -1794,3 +1813,444 @@ def test_charges_the_log_cannot_price_mark_the_cost_incomplete(tmp_path):
         assert data["by_provider"]["claude"]["cost_complete"] is False, name
         assert data["items"]["wk-extra"]["cost_note"] == "some charges not priced exactly", name
         assert data["pricing_caveats"], name
+
+
+# --- BRIEF-REVIEW-FIXES: Reviewer's cases across all 7 numbered points ---
+
+
+def test_review_1_gaps_t3_schema_native_id_unknown_provider_midnight_and_archive_move(tmp_path):
+    # 1a. Missing T3 coverage tables (provider_turns/provider_threads) -> missing_t3_schema gap, exit 1
+    root = tmp_path / "r1"
+    write_jsonl(
+        root / "projects" / "demo" / "s1.jsonl",
+        [
+            claude_user("bead=wk-rv01", "2026-12-27T10:00:00Z", uuid="u1", session_id="s1"),
+            claude_asst("2026-12-27T10:00:05Z", msg_id="m1", session_id="s1", input_tokens=100, output_tokens=0, cache_read=0),
+        ],
+    )
+    t3_min = tmp_path / "t3_min.sqlite"
+    c = sqlite3.connect(str(t3_min))
+    c.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)")
+    c.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, role TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    c.execute("CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, provider_turn_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    c.execute("CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, child_thread_id TEXT, provider_thread_id TEXT, origin TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    c.commit()
+    c.close()
+    p_schema = run_cli("--since", "2026-12-27", "--roots", str(root), "--t3-state", str(t3_min), "--json", check=False)
+    assert p_schema.returncode == 1
+    d_schema = json.loads(p_schema.stdout)
+    assert any(g["kind"] == "missing_t3_schema" for g in d_schema["gaps"])
+    assert d_schema["cost_complete"] is False
+
+    # 1b. No native ID, unknown provider, log cut off after metadata, subagent without parent,
+    #     turn spanning midnight (included), and failed turn with 0 T3 usage (excluded with proof)
+    root2 = tmp_path / "r2"
+    # Log cut off right after session_meta (no usage in window!) -> does NOT satisfy T3 coverage
+    write_jsonl(
+        root2 / "sessions" / "2026" / "12" / "27" / "meta_only.jsonl",
+        [codex_event("session_meta", {"id": "cx-meta-only", "source": "cli"}, "2026-12-27T10:00:00Z")],
+    )
+    # Subagent log without parent's log -> does NOT satisfy parent's T3 coverage
+    write_jsonl(
+        root2 / "projects" / "demo" / "parent-no-log" / "subagents" / "agent-sub1.jsonl",
+        [
+            claude_user("sub work", "2026-12-27T10:00:00Z", uuid="u1", session_id="parent-no-log", agent_id="sub1", is_sidechain=True),
+            claude_asst("2026-12-27T10:00:05Z", msg_id="msub1", session_id="parent-no-log", agent_id="sub1", is_sidechain=True, input_tokens=50, output_tokens=0, cache_read=0),
+        ],
+    )
+    t3_full = tmp_path / "t3_full.sqlite"
+    conn = sqlite3.connect(str(t3_full))
+    conn.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, role TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, provider_turn_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, child_thread_id TEXT, provider_thread_id TEXT, origin TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT NOT NULL, started_at TEXT, completed_at TEXT, status TEXT, payload_json TEXT)")
+    conn.executemany(
+        "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
+        [
+            ("pt-meta", "t1", "codex", json.dumps({"nativeThreadRef": {"nativeId": "cx-meta-only"}})),
+            ("pt-parent", "t2", "claudeAgent", json.dumps({"nativeThreadRef": {"nativeId": "parent-no-log"}})),
+            ("pt-noid", "t3", "claudeAgent", json.dumps({})),
+            ("pt-unk", "t4", "mystery-vendor", json.dumps({"nativeThreadRef": {"nativeId": "mv-1"}})),
+            ("pt-mid", "t5", "codex", json.dumps({"nativeThreadRef": {"nativeId": "cx-midnight"}})),
+            ("pt-fail0", "t6", "codex", json.dumps({"nativeThreadRef": {"nativeId": "cx-failed-at-start"}})),
+            ("pt-stop", "t7", "codex", json.dumps({"nativeThreadRef": {"nativeId": "cx-stopped-unknown"}})),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("tu-1", "t1", "pt-meta", "2026-12-27T10:00:00Z", "2026-12-27T10:00:10Z", "completed", json.dumps({"turnTokenUsage": {"usageStatus": "complete", "inputTokens": 10, "outputTokens": 5}})),
+            ("tu-2", "t2", "pt-parent", "2026-12-27T10:00:00Z", "2026-12-27T10:00:10Z", "completed", json.dumps({"turnTokenUsage": {"usageStatus": "complete", "inputTokens": 10, "outputTokens": 5}})),
+            ("tu-3", "t3", "pt-noid", "2026-12-27T10:00:00Z", "2026-12-27T10:00:10Z", "completed", json.dumps({})),
+            ("tu-4", "t4", "pt-unk", "2026-12-27T10:00:00Z", "2026-12-27T10:00:10Z", "completed", json.dumps({})),
+            # Turn spanning midnight (starts Dec 26 23:55, ends Dec 27 00:05) -> touches Dec 27 window!
+            ("tu-5", "t5", "pt-mid", "2026-12-26T23:55:00Z", "2026-12-27T00:05:00Z", "completed", json.dumps({"turnTokenUsage": {"usageStatus": "complete", "inputTokens": 10, "outputTokens": 5}})),
+            # Failed at start with 0 T3 tokens -> excluded (NOT a missing-log gap!)
+            ("tu-6", "t6", "pt-fail0", "2026-12-27T10:00:00Z", "2026-12-27T10:00:01Z", "failed", json.dumps({"turnTokenUsage": {"usageStatus": "partial", "inputTokens": 0, "outputTokens": 0}})),
+            # Stopped, and T3 doesn't know the usage -> say so, don't treat it as zero
+            ("tu-7", "t7", "pt-stop", "2026-12-27T10:00:00Z", "2026-12-27T10:00:09Z", "interrupted", json.dumps({"turnTokenUsage": {"usageStatus": "unavailable"}})),
+            ("tu-8", "t7", "pt-stop", "2026-12-27T11:00:00Z", "2026-12-27T11:00:09Z", "interrupted", json.dumps({})),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    p_cov = run_cli("--since", "2026-12-27", "--roots", str(root2), "--t3-state", str(t3_full), "--json", check=False)
+    assert p_cov.returncode == 1
+    d_cov = json.loads(p_cov.stdout)
+    kinds = {g["kind"] for g in d_cov["gaps"]}
+    assert {"t3_turn_without_native_id", "t3_unknown_provider", "missing_t3_session_logs"} <= kinds
+    assert "cx-meta-only" in d_cov["diagnostics"]["t3_log_coverage"]["codex"]["missing_ids"]
+    assert "cx-midnight" in d_cov["diagnostics"]["t3_log_coverage"]["codex"]["missing_ids"]
+    assert "cx-failed-at-start" not in d_cov["diagnostics"]["t3_log_coverage"]["codex"]["missing_ids"]
+    assert "parent-no-log" in d_cov["diagnostics"]["t3_log_coverage"]["claude"]["missing_ids"]
+    assert d_cov["diagnostics"]["t3_excluded_no_reply_turns"] == 1
+    stopped = [g for g in d_cov["gaps"] if g["kind"] == "t3_stopped_turn_unknown_usage"]
+    assert [(g["count"], g["severity"]) for g in stopped] == [(2, "uncertain_cost")]
+    assert d_cov["diagnostics"]["t3_excluded_no_reply_reason"]
+
+    # 1c. File moved to archived_sessions between discovery and open -> recovered with no gap
+    import work_cost
+
+    arch_root = tmp_path / "arch_move"
+    src_file = write_jsonl(
+        arch_root / "sessions" / "2026" / "12" / "27" / "moved.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-mv", "source": "cli"}, "2026-12-27T10:00:00Z"),
+            codex_event("turn_context", {"turn_id": "t1", "model": "gpt-6.3-astra"}, "2026-12-27T10:00:00Z"),
+            codex_event("event_msg", {"type": "user_message", "message": "bead=wk-mv01"}, "2026-12-27T10:00:01Z"),
+            codex_event("token_usage_record", {"session_id": "cx-mv", "thread_id": "cx-mv", "turn_id": "t1", "response_id": "rmv1", "model": "gpt-6.3-astra", "usage": codex_usage(100, 20, 0)}, "2026-12-27T10:00:05Z"),
+        ],
+    )
+    arch_dir = arch_root / "archived_sessions"
+    arch_dir.mkdir()
+    orig_discover = work_cost.discover_files
+
+    def discover_then_move(*a, **kw):
+        res = orig_discover(*a, **kw)
+        src_file.rename(arch_dir / src_file.name)
+        return res
+
+    work_cost.discover_files = discover_then_move
+    try:
+        rep_mv = work_cost.build_report(roots=[arch_root], since=work_cost.parse_ts("2026-12-27T00:00:00Z"), until=None)
+    finally:
+        work_cost.discover_files = orig_discover
+    assert rep_mv["items"]["wk-mv01"]["tokens"]["total"] == 120
+    assert rep_mv["gaps"] == []
+
+    # 1d. Forked Claude file sorting before original still counts original as read (no double count);
+    #     Codex subagent with own session_id counts for itself in T3, NEVER for its missing parent.
+    fork_root = tmp_path / "fork_cov"
+    write_jsonl(
+        fork_root / "projects" / "demo" / "00-fork.jsonl",
+        [
+            claude_user("bead=wk-fk01", "2026-12-27T10:00:00Z", uuid="u1", session_id="00-fork"),
+            claude_asst("2026-12-27T10:00:05Z", msg_id="msg-shared-fk", uuid="a1", session_id="00-fork", input_tokens=100, output_tokens=0, cache_read=0),
+        ],
+    )
+    write_jsonl(
+        fork_root / "projects" / "demo" / "zz-orig.jsonl",
+        [
+            claude_user("bead=wk-fk01", "2026-12-27T10:00:00Z", uuid="u1", session_id="zz-orig"),
+            claude_asst("2026-12-27T10:00:05Z", msg_id="msg-shared-fk", uuid="a1", session_id="zz-orig", input_tokens=100, output_tokens=0, cache_read=0),
+        ],
+    )
+    write_jsonl(
+        fork_root / "sessions" / "2026" / "12" / "27" / "rollout-sub.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-sub-own", "source": {"subagent": {"thread_spawn": {"parent_thread_id": "cx-parent-miss"}}}}, "2026-12-27T10:00:00Z"),
+            codex_event("turn_context", {"turn_id": "t1", "model": "gpt-6.3-astra"}, "2026-12-27T10:00:00Z"),
+            codex_event("event_msg", {"type": "user_message", "message": "bead=wk-fk02"}, "2026-12-27T10:00:01Z"),
+            codex_event("token_usage_record", {"session_id": "cx-sub-own", "thread_id": "cx-sub-own", "turn_id": "t1", "response_id": "rfk1", "model": "gpt-6.3-astra", "usage": codex_usage(80, 0, 0)}, "2026-12-27T10:00:05Z"),
+        ],
+    )
+    t3_fk = make_t3_db(
+        tmp_path / "t3_fk.sqlite",
+        provider_threads=[
+            ("pt-fk", "t-fk", "claudeAgent", "00-fork"),
+            ("pt-orig", "t-orig", "claudeAgent", "zz-orig"),
+            ("pt-sub", "t-sub", "codex", "cx-sub-own"),
+            ("pt-par", "t-par", "codex", "cx-parent-miss"),
+        ],
+        provider_turns=[
+            ("tr-fk", "t-fk", "pt-fk", "2026-12-27T10:00:00Z", "2026-12-27T10:00:06Z"),
+            ("tr-orig", "t-orig", "pt-orig", "2026-12-27T10:00:00Z", "2026-12-27T10:00:06Z"),
+            ("tr-sub", "t-sub", "pt-sub", "2026-12-27T10:00:00Z", "2026-12-27T10:00:06Z"),
+            ("tr-par", "t-par", "pt-par", "2026-12-27T10:00:00Z", "2026-12-27T10:00:06Z"),
+        ],
+    )
+    d_fk = run_json(fork_root, "--t3-state", str(t3_fk), "--allow-gaps")
+    assert d_fk["items"]["wk-fk01"]["tokens"]["total"] == 100  # NOT double-counted
+    assert d_fk["diagnostics"]["t3_log_coverage"]["claude"]["missing_ids"] == []
+    assert d_fk["diagnostics"]["t3_log_coverage"]["codex"]["missing_ids"] == ["cx-parent-miss"]
+
+
+def test_review_2_evidence_top_of_message_and_strict_bd_positions(tmp_path):
+    write_jsonl(
+        tmp_path / "projects" / "demo" / "ev.jsonl",
+        [
+            # Line 1 bead= -> counts
+            claude_user("bead=wk-top1\nDo task", "2026-12-27T08:00:00Z", uuid="u1"),
+            claude_asst("2026-12-27T08:00:05Z", msg_id="m1", input_tokens=100, output_tokens=0, cache_read=0),
+            # Line 2 Review: bead= -> counts
+            claude_user("Header\nReview: bead=wk-top2\nBody", "2026-12-27T08:15:00Z", uuid="u2"),
+            claude_asst("2026-12-27T08:15:05Z", msg_id="m2", input_tokens=110, output_tokens=0, cache_read=0),
+            # Line 3 after role sentence -> counts
+            claude_user("Act as the implementation sub-agent for this task.\nReview: round 1\nbead=wk-top3\n", "2026-12-27T08:30:00Z", uuid="u3"),
+            claude_asst("2026-12-27T08:30:05Z", msg_id="m3", input_tokens=120, output_tokens=0, cache_read=0),
+            # Line 3 WITHOUT role sentence, quoted text, inline code, pasted instructions, Bead:, builder for -> ALL IGNORED
+            claude_user("Line 1\nLine 2\nbead=wk-bad1\n> bead=wk-bad2\n`bead=wk-bad3`\nBead: wk-bad4\nbuilder for wk-bad5", "2026-12-27T08:45:00Z", uuid="u4"),
+            claude_asst(
+                "2026-12-27T08:45:05Z",
+                msg_id="m4",
+                input_tokens=130,
+                output_tokens=0,
+                cache_read=0,
+                content=[
+                    # bd create with title that looks like an ID & --parent -> NOT evidence!
+                    claude_bash_tool_use("bd create wk-bad6 --parent wk-bad7 && bd update --parent wk-bad8", "tu-1"),
+                ],
+            ),
+            # Valid bd comments add ID (and comment text mentioning another ID is ignored!)
+            claude_user("add comment", "2026-12-27T09:00:00Z", uuid="u5"),
+            claude_asst(
+                "2026-12-27T09:00:05Z",
+                msg_id="m5",
+                input_tokens=140,
+                output_tokens=0,
+                cache_read=0,
+                content=[claude_bash_tool_use("bd comments add wk-top4 'relates to wk-bad9'", "tu-2")],
+            ),
+        ],
+    )
+    data = run_json(tmp_path)
+    assert set(data["items"].keys()) == {"wk-top1", "wk-top2", "wk-top3", "wk-top4"}
+    assert data["unassigned"]["tokens"]["total"] == 130
+
+
+def test_review_3_inheritance_session_bound_no_fallbacks_and_codex_user_merge(tmp_path):
+    valid_launch = "Launch: v1 bead=wk-ss01 kind=build need=routine advised=none tool=unknown at=2026-12-27T05:00Z why=advice id=0a1b2c3d"
+    # 3a. Claude file resumed under another sessionId -> NEITHER launch sticky NOR 5m crosses sessionId!
+    # Also late child result with unknown tool_use_id -> NO link to latest turn!
+    write_jsonl(
+        tmp_path / "projects" / "demo" / "resumed_sid.jsonl",
+        [
+            claude_user(valid_launch, "2026-12-27T10:00:00Z", uuid="u1", session_id="sess-old"),
+            claude_asst("2026-12-27T10:00:10Z", msg_id="m1", uuid="a1", session_id="sess-old", input_tokens=100, output_tokens=0, cache_read=0),
+            # 1 minute later, DIFFERENT sessionId -> must NOT inherit wk-ss01!
+            claude_user("continue under new session", "2026-12-27T10:01:00Z", uuid="u2", session_id="sess-new"),
+            claude_asst("2026-12-27T10:01:05Z", msg_id="m2", uuid="a2", session_id="sess-new", input_tokens=200, output_tokens=0, cache_read=0),
+            # Late child tool_result with UNKNOWN tool_use_id -> must NOT attach sub-late to Turn 0 or Turn 1
+            claude_user(
+                [{"type": "tool_result", "tool_use_id": "tu-unknown", "content": "done"}],
+                "2026-12-27T10:01:10Z",
+                uuid="u3",
+                session_id="sess-old",
+                tool_use_result={"agentId": "sub-late"},
+            ),
+        ],
+    )
+    write_jsonl(
+        tmp_path / "projects" / "demo" / "sess-old" / "subagents" / "agent-sub-late.jsonl",
+        [
+            claude_user("sub task", "2026-12-27T10:00:02Z", uuid="us1", session_id="sess-old", agent_id="sub-late", is_sidechain=True),
+            claude_asst("2026-12-27T10:00:08Z", msg_id="ms1", uuid="as1", parent="us1", session_id="sess-old", agent_id="sub-late", is_sidechain=True, input_tokens=70, output_tokens=0, cache_read=0),
+        ],
+    )
+
+    # 3b. Codex user message in BOTH response_item + event_msg forms with conflicting bd write -> ONE turn -> several!
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "codex_dual.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-dual", "source": "cli"}, "2026-12-27T10:00:00Z"),
+            codex_event("turn_context", {"turn_id": "t1", "model": "gpt-6.3-astra"}, "2026-12-27T10:00:00Z"),
+            codex_event("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "bead=wk-aa01"}]}, "2026-12-27T10:00:01Z"),
+            codex_event("event_msg", {"type": "user_message", "message": "bead=wk-aa01"}, "2026-12-27T10:00:01Z"),
+            codex_event("response_item", {"type": "custom_tool_call", "name": "exec", "input": "bd update wk-bb02 --claim"}, "2026-12-27T10:00:02Z"),
+            codex_event("token_usage_record", {"session_id": "cx-dual", "thread_id": "cx-dual", "turn_id": "t1", "response_id": "r-d1", "model": "gpt-6.3-astra", "usage": codex_usage(300, 0, 0)}, "2026-12-27T10:00:05Z"),
+        ],
+    )
+
+    # 3c. Counter-only Codex messages without turn IDs -> separate turns cleanly split
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "codex_notid.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-notid", "source": "cli"}, "2026-12-27T11:00:00Z"),
+            codex_event("event_msg", {"type": "user_message", "message": "bead=wk-nt01"}, "2026-12-27T11:00:01Z"),
+            codex_event("event_msg", {"type": "token_count", "info": {"total_token_usage": codex_usage(100, 0, 0)}}, "2026-12-27T11:00:05Z"),
+            codex_event("event_msg", {"type": "user_message", "message": "bead=wk-nt02"}, "2026-12-27T11:20:01Z"),
+            codex_event("event_msg", {"type": "token_count", "info": {"total_token_usage": codex_usage(250, 0, 0)}}, "2026-12-27T11:20:05Z"),
+        ],
+    )
+
+    # 3d. Neon message without a run link -> NO fallback (stays unassigned)
+    neon_db = make_neon_db(
+        tmp_path / "neon.sqlite",
+        [{"provider_turn_id": "n-norun", "thread_id": "th-norun", "started_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:00:05Z", "uncached_input_tokens": 90, "output_tokens": 0, "total_tokens": 90}],
+    )
+    t3_db = make_t3_db(
+        tmp_path / "t3.sqlite",
+        threads=[("th-norun", {})],
+        # Message has run_id=None and no turn_items link -> must NOT be attached to n-norun
+        messages=[("m1", "th-norun", None, "2026-12-27T10:00:00Z", "bead=wk-norun1")],
+    )
+
+    data = run_json(tmp_path, "--neon-usage", str(neon_db), "--t3-state", str(t3_db), "--allow-gaps")
+    assert data["items"]["wk-ss01"]["tokens"]["total"] == 100
+    assert data["items"]["wk-nt01"]["tokens"]["total"] == 100
+    assert data["items"]["wk-nt02"]["tokens"]["total"] == 150
+    assert "wk-aa01" not in data["items"] and "wk-bb02" not in data["items"]
+    assert "wk-norun1" not in data["items"]
+    assert data["several"]["tokens"]["total"] == 300
+    assert data["unassigned"]["tokens"]["total"] == 200 + 70 + 90  # sess-new + sub-late + neon norun
+
+
+def test_review_4_counting_mixed_codex_midnight_growth_fork_and_invalid_parts(tmp_path):
+    # 4a. Counter-only turn of 100 + recorded request turn of 200 in ONE Codex file (300 total; 100 if 2nd outside window)
+    #     Also Turn 2 omits model -> "unknown", NOT Turn 1's model!
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "mixed.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-mix", "source": "cli"}, "2026-12-27T10:00:00Z"),
+            codex_event("turn_context", {"turn_id": "t1", "model": "gpt-6.3-astra"}, "2026-12-27T10:00:00Z"),
+            codex_event("event_msg", {"type": "user_message", "message": "bead=wk-mx01"}, "2026-12-27T10:00:01Z"),
+            codex_event("event_msg", {"type": "token_count", "info": {"total_token_usage": codex_usage(100, 0, 0)}}, "2026-12-27T10:00:05Z"),
+            # Turn 2 has NO model in turn_context and NO model on token_usage_record -> "unknown"
+            codex_event("turn_context", {"turn_id": "t2"}, "2026-12-28T10:00:00Z"),
+            codex_event("event_msg", {"type": "user_message", "message": "bead=wk-mx02"}, "2026-12-28T10:00:01Z"),
+            codex_event("token_usage_record", {"session_id": "cx-mix", "thread_id": "cx-mix", "turn_id": "t2", "response_id": "rmx2", "usage": codex_usage(200, 0, 0)}, "2026-12-28T10:00:05Z"),
+            codex_event("event_msg", {"type": "token_count", "info": {"total_token_usage": codex_usage(300, 0, 0)}}, "2026-12-28T10:00:05Z"),
+        ],
+    )
+    both_days = run_json(tmp_path)
+    assert both_days["items"]["wk-mx01"]["tokens"]["total"] == 100
+    assert both_days["items"]["wk-mx02"]["tokens"]["total"] == 200
+    assert both_days["items"]["wk-mx02"]["models"] == ["unknown"]
+    day1_only = run_json(tmp_path, "--until", "2026-12-27")
+    assert day1_only["items"]["wk-mx01"]["tokens"]["total"] == 100
+    assert "wk-mx02" not in day1_only["items"]
+
+    # 4b. Claude reply repeated over midnight (Dec 26 23:59:59Z -> Dec 27 00:00:01Z),
+    #     growing usage on repeated lines (10 -> 50), empty usage {}, <synthetic> 0 tokens,
+    #     forked Codex file with replayed parent counter steps, and Neon parts 110 vs declared 400
+    r2 = tmp_path / "r2"
+    write_jsonl(
+        r2 / "projects" / "demo" / "mid.jsonl",
+        [
+            claude_user("bead=wk-mid1", "2026-12-26T23:59:55Z", uuid="u1"),
+            # Repeated over midnight -> first line is Dec 26 -> NOT counted on Dec 27!
+            claude_asst("2026-12-26T23:59:59Z", msg_id="m-mid", input_tokens=100, output_tokens=10, cache_read=0),
+            claude_asst("2026-12-27T00:00:01Z", msg_id="m-mid", input_tokens=100, output_tokens=10, cache_read=0),
+            # Repeated lines with growing usage -> takes largest (50 output -> 150 total)
+            claude_user("bead=wk-grow", "2026-12-27T01:00:00Z", uuid="u2"),
+            claude_asst("2026-12-27T01:00:01Z", msg_id="m-grow", input_tokens=100, output_tokens=10, cache_read=0),
+            claude_asst("2026-12-27T01:00:02Z", msg_id="m-grow", input_tokens=100, output_tokens=50, cache_read=0),
+            # Empty Claude usage {} -> reply_without_usage gap
+            {"type": "assistant", "uuid": "a-emp", "sessionId": "mid", "timestamp": "2026-12-27T01:00:05Z", "message": {"role": "assistant", "id": "m-emp", "model": "claude-opus-5-6", "usage": {}, "content": []}},
+            # <synthetic> with 0 tokens -> NOT a gap
+            claude_asst("2026-12-27T01:00:06Z", msg_id="m-syn", model="<synthetic>", input_tokens=0, output_tokens=0, cache_read=0),
+        ],
+    )
+    # Forked Codex file with replayed parent counter steps + invalid parts (cached > input)
+    write_jsonl(
+        r2 / "sessions" / "2026" / "12" / "27" / "forked.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-child", "forked_from_id": "cx-parent", "timestamp": "2026-12-27T10:00:00Z", "source": "cli"}, "2026-12-27T10:00:00Z"),
+            # Replayed parent counter step (timestamp before fork_ts) -> counts for nothing, advances baseline to 500
+            codex_event("event_msg", {"type": "token_count", "info": {"total_token_usage": codex_usage(500, 0, 0)}}, "2026-12-27T09:50:00Z"),
+            codex_event("turn_context", {"turn_id": "tc1", "model": "gpt-6.3-astra"}, "2026-12-27T10:00:01Z"),
+            codex_event("event_msg", {"type": "user_message", "message": "bead=wk-frk1"}, "2026-12-27T10:00:01Z"),
+            # New child counter step: total=580 -> delta=80 only!
+            codex_event("event_msg", {"type": "token_count", "info": {"total_token_usage": codex_usage(580, 0, 0)}}, "2026-12-27T10:00:05Z"),
+            # Invalid Codex parts: cached (200) > input (100) -> invalid_usage_parts gap
+            codex_event("turn_context", {"turn_id": "tc2", "model": "gpt-6.3-astra"}, "2026-12-27T10:10:00Z"),
+            codex_event("token_usage_record", {"session_id": "cx-child", "thread_id": "cx-child", "turn_id": "tc2", "response_id": "r-badp", "model": "gpt-6.3-astra", "usage": {"input_tokens": 100, "cached_input_tokens": 200, "output_tokens": 10}}, "2026-12-27T10:10:05Z"),
+        ],
+    )
+    # Neon parts of 110 against declared 400 -> invalid_usage_parts gap, NOT counted as a number
+    neon_bad = make_neon_db(
+        tmp_path / "neon_bad.sqlite",
+        [{"provider_turn_id": "n-badp", "thread_id": "th-badp", "started_at": "2026-12-27T10:00:00Z", "completed_at": "2026-12-27T10:00:05Z", "uncached_input_tokens": 100, "cached_input_tokens": 0, "cache_creation_tokens": 0, "output_tokens": 10, "total_tokens": 400}],
+    )
+    t3_bad = make_t3_db(tmp_path / "t3_bad.sqlite", threads=[("th-badp", {})])
+
+    p_bad = run_cli("--since", "2026-12-27", "--roots", str(r2), "--neon-usage", str(neon_bad), "--t3-state", str(t3_bad), "--json", check=False)
+    assert p_bad.returncode == 1
+    d_bad = run_json(r2, "--neon-usage", str(neon_bad), "--t3-state", str(t3_bad), "--allow-gaps")
+    assert "wk-mid1" not in d_bad["items"]
+    assert d_bad["items"]["wk-grow"]["tokens"]["total"] == 150
+    assert d_bad["items"]["wk-frk1"]["tokens"]["total"] == 80
+    assert d_bad["by_provider"]["neon"]["total_tokens"] == 0
+    gaps_by_kind = {g["kind"]: g for g in d_bad["gaps"]}
+    assert gaps_by_kind["reply_without_usage"]["count"] == 1
+    assert gaps_by_kind["invalid_usage_parts"]["count"] == 2
+    assert gaps_by_kind["invalid_usage_parts"]["tokens"] == 400
+
+
+def test_review_5_exact_or_dated_prices_and_6_text_output(tmp_path):
+    valid_ln = "Launch: v1 bead=wk-tx01 kind=build need=routine advised=none tool=unknown at=2026-12-27T05:00Z why=advice id=0a1b2c3d"
+    write_jsonl(
+        tmp_path / "projects" / "demo" / "p56.jsonl",
+        [
+            claude_user(valid_ln, "2026-12-27T10:00:00Z", uuid="u1", session_id="s-tx"),
+            # Exact claude-opus-5-6 priced at $4 in / $20 out / $0.20 read
+            claude_asst("2026-12-27T10:00:05Z", msg_id="m1", session_id="s-tx", model="claude-opus-5-6", input_tokens=1_000_000, output_tokens=0, cache_read=0),
+            # Later turn via launch line (>5m)
+            claude_user("follow up", "2026-12-27T10:20:00Z", uuid="u2", session_id="s-tx"),
+            claude_asst("2026-12-27T10:20:05Z", msg_id="m2", session_id="s-tx", model="claude-opus-5-6-20261201", input_tokens=500_000, output_tokens=0, cache_read=0),
+            # Invented Claude version -> unpriced (exit 0, cost unknown, cost_complete=False)
+            claude_user("bead=wk-inv1", "2026-12-27T11:00:00Z", uuid="u3", session_id="s-tx"),
+            claude_asst("2026-12-27T11:00:05Z", msg_id="m3", session_id="s-tx", model="claude-opus-99-invented", input_tokens=100, output_tokens=0, cache_read=0),
+        ],
+    )
+    proc = run_cli("--since", "2026-12-27", "--roots", str(tmp_path))
+    assert proc.returncode == 0  # unpriced_model is uncertain_cost, not missing_usage
+    txt = proc.stdout
+    assert "Gaps:" in txt.splitlines()[1]
+    assert "ViaPar" in txt and "LnLater" in txt
+    assert "500,000" in [ln for ln in txt.splitlines() if ln.startswith("wk-tx01")][0]
+    prov_lines = [ln for ln in txt.splitlines() if ln.strip().startswith("Provider claude:")]
+    assert prov_lines and "(window unlinked: 0.0%)" in prov_lines[0]
+
+    data = run_json(tmp_path)
+    assert data["items"]["wk-tx01"]["cost_usd"] == pytest.approx(6.0)  # (1M + 0.5M) * $4/M
+    assert data["items"]["wk-inv1"]["cost_usd"] == "unknown"
+    assert data["cost_complete"] is False
+
+
+def test_review_end_to_end_totals_mismatch_exits_1_per_provider_and_overall(tmp_path):
+    write_jsonl(
+        tmp_path / "projects" / "demo" / "s1.jsonl",
+        [
+            claude_user("bead=wk-tm01", "2026-12-27T10:00:00Z", uuid="u1"),
+            claude_asst("2026-12-27T10:00:05Z", msg_id="m1", input_tokens=100, output_tokens=0, cache_read=0),
+        ],
+    )
+    # 1. Per-provider mismatch exits 1 via CLI main()
+    driver_prov = (
+        f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import work_cost\n"
+        "orig = work_cost.check_totals\n"
+        "def bad(items, sev, una, raw, inc=None, *, label='overall'):\n"
+        "    if label == 'claude': raw = dict(raw, total=raw['total'] + 1)\n"
+        "    return orig(items, sev, una, raw, inc, label=label)\n"
+        "work_cost.check_totals = bad\n"
+        "raise SystemExit(work_cost.main(sys.argv[1:]))\n"
+    )
+    p1 = subprocess.run([sys.executable, "-c", driver_prov, "--since", "2026-12-27", "--roots", str(tmp_path)], capture_output=True, text=True)
+    assert p1.returncode == 1 and "claude totals mismatch" in p1.stderr
+
+    # 2. Overall mismatch exits 1 via CLI main()
+    driver_all = (
+        f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import work_cost\n"
+        "orig = work_cost.check_totals\n"
+        "def bad(items, sev, una, raw, inc=None, *, label='overall'):\n"
+        "    if label == 'overall': raw = dict(raw, total=raw['total'] + 1)\n"
+        "    return orig(items, sev, una, raw, inc, label=label)\n"
+        "work_cost.check_totals = bad\n"
+        "raise SystemExit(work_cost.main(sys.argv[1:]))\n"
+    )
+    p2 = subprocess.run([sys.executable, "-c", driver_all, "--since", "2026-12-27", "--roots", str(tmp_path)], capture_output=True, text=True)
+    assert p2.returncode == 1 and "overall totals mismatch" in p2.stderr

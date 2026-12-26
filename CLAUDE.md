@@ -78,12 +78,14 @@ optionally reads Neon `neon_turn_usage` and T3 state databases in `mode=ro` via
 `scripts/neon_turns.py`) without hooks, schema changes, or opening `metrics.db`.
 
 - **Covers:** Default roots (`~/.claude`, `~/.codex`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`)
-  reported with file/token counts, T3 session log-coverage check (`--allow-missing-logs` to
-  bypass exit 1), turn-level attribution (launch line, fixed forms, `bd` write commands,
-  5-minute follow-ups, recorded parent links marked `via parent`), per-provider shares
-  and conservation checks, window unlinked share alongside every cost, verified exact-name
-  list prices (`gemini-4-neon`, `gpt-6.3-astra`), and diagnostics for malformed/cut-off
-  lines, missing usage, running/incomplete turns, and unpriced models.
+  reported with file/token counts, unified `gaps` list (`--allow-gaps` to bypass exit 1 on
+  missing-usage gaps), T3 span-based log-coverage check, turn-level attribution (launch line,
+  top-of-message `bead=ID`, `bd update|close|comments add ID`, same-session 5-minute
+  follow-ups, recorded parent turns marked `via parent`, same-session launch-line sticky
+  later turns), per-provider shares and conservation checks, window unlinked share alongside
+  every item and provider cost, and exact/dated list prices (`claude-opus-5-6`,
+  `claude-sonnet-5-6`, `gemini-4-neon`, `gpt-6.3-astra`). SQLite inputs open `mode=ro`
+  (SQLite may create `-wal`/`-shm` beside a closed DB; data is never written).
 - **Does not cover:** Pre-`2026-12-27` history, `metrics.db`, other providers or other
   machines (reported as unknown unless supplied via `--uncovered-tokens`), or fabricated
   prices for unpriced models (tokens shown, cost `"unknown"`).
