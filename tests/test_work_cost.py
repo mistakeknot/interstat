@@ -2254,3 +2254,290 @@ def test_review_end_to_end_totals_mismatch_exits_1_per_provider_and_overall(tmp_
     )
     p2 = subprocess.run([sys.executable, "-c", driver_all, "--since", "2026-12-27", "--roots", str(tmp_path)], capture_output=True, text=True)
     assert p2.returncode == 1 and "overall totals mismatch" in p2.stderr
+
+
+# --- Final Four Fixes Tests (must fail on b3cf0868, pass after fixes) ---
+
+
+def test_final_1_missing_neon_turns_in_t3_window_and_stopped_states(tmp_path):
+    write_jsonl(
+        tmp_path / "projects" / "demo" / "s1.jsonl",
+        [
+            claude_user("bead=wk-f101", "2026-12-27T10:00:00Z", uuid="u1", session_id="s1"),
+            claude_asst("2026-12-27T10:00:05Z", msg_id="m1", session_id="s1", input_tokens=100, output_tokens=0, cache_read=0),
+        ],
+    )
+    neon_db = make_neon_db(
+        tmp_path / "neon.sqlite",
+        [
+            {
+                "provider_turn_id": "n-present",
+                "thread_id": "th-n1",
+                "started_at": "2026-12-27T13:00:00Z",
+                "completed_at": "2026-12-27T13:05:00Z",
+                "model": "gemini-4-neon",
+                "uncached_input_tokens": 80,
+                "output_tokens": 20,
+                "total_tokens": 100,
+            }
+        ],
+    )
+    t3_db = tmp_path / "t3_neon.sqlite"
+    conn = sqlite3.connect(str(t3_db))
+    conn.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, role TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, provider_turn_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, child_thread_id TEXT, provider_thread_id TEXT, origin TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT NOT NULL, started_at TEXT, completed_at TEXT, status TEXT, payload_json TEXT)")
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-c1', 'th-c1', 'claudeAgent', ?)", (json.dumps({"nativeThreadRef": {"nativeId": "s1"}}),))
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-n1', 'th-n1', 'antigravity', '{}')")
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('ct-1', 'th-c1', 'pt-c1', '2026-12-27T10:00:00Z', '2026-12-27T10:00:10Z', 'completed', NULL)")
+    # Present in neon_usage -> OK
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('n-present', 'th-n1', 'pt-n1', '2026-12-27T13:00:00Z', '2026-12-27T13:05:00Z', 'completed', ?)", (json.dumps({"turnTokenUsage": {"inputTokens": 80, "outputTokens": 20, "usageStatus": "complete"}}),))
+    # Missing on Dec 27 with unavailable T3 usage -> missing_usage gap on Dec 27 (tokens None)
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('n-miss-27', 'th-n1', 'pt-n1', '2026-12-27T10:00:00Z', '2026-12-27T10:05:00Z', 'completed', ?)", (json.dumps({"turnTokenUsage": {"usageStatus": "unavailable"}}),))
+    # Stopped with zero T3 usage -> excluded, NOT a gap
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('n-cancel-zero', 'th-n1', 'pt-n1', '2026-12-27T11:00:00Z', '2026-12-27T11:01:00Z', 'cancelled', ?)", (json.dumps({"turnTokenUsage": {"inputTokens": 0, "outputTokens": 0, "usageStatus": "complete"}}),))
+    # Stopped with unknown T3 usage -> uncertain_cost gap, NOT missing_usage
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('n-fail-unk', 'th-n1', 'pt-n1', '2026-12-27T12:00:00Z', '2026-12-27T12:01:00Z', 'failed', ?)", (json.dumps({"turnTokenUsage": {"usageStatus": "unavailable"}}),))
+    # Spans midnight Dec 27 23:55 -> Dec 28 00:05 -> counted ONLY in Dec 28 window (with T3 tokens=550), NOT Dec 27!
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('n-mid-28', 'th-n1', 'pt-n1', '2026-12-27T23:55:00Z', '2026-12-28T00:05:00Z', 'completed', ?)", (json.dumps({"turnTokenUsage": {"inputTokens": 500, "cachedInputTokens": 400, "outputTokens": 50, "usageStatus": "complete"}}),))
+    conn.commit()
+    conn.close()
+
+    # Dec 27 window: n-miss-27 missing (exit 1), n-mid-28 NOT counted here, n-cancel-zero excluded, n-fail-unk uncertain_cost
+    p27 = run_cli("--since", "2026-12-27", "--until", "2026-12-27", "--roots", str(tmp_path), "--neon-usage", str(neon_db), "--t3-state", str(t3_db), "--json", check=False)
+    assert p27.returncode == 1
+    d27 = json.loads(p27.stdout)
+    g27 = {g["kind"]: g for g in d27["gaps"]}
+    assert "missing_neon_usage_turns" in g27
+    assert g27["missing_neon_usage_turns"]["severity"] == "missing_usage"
+    assert g27["missing_neon_usage_turns"]["count"] == 1
+    assert g27["missing_neon_usage_turns"]["tokens"] is None
+    assert g27["t3_stopped_turn_unknown_usage"]["severity"] == "uncertain_cost"
+    assert g27["t3_stopped_turn_unknown_usage"]["count"] == 1
+    assert d27["diagnostics"]["t3_excluded_no_reply_turns"] == 1
+    assert d27["diagnostics"]["t3_log_coverage"]["neon"]["missing_ids"] == ["n-miss-27"]
+    assert d27["by_provider"]["neon"]["cost_complete"] is False
+
+    # Dec 28 window: ONLY n-mid-28 is missing, with tokens == 550 (inputTokens + outputTokens, not double-counting cached)
+    p28 = run_cli("--since", "2026-12-28", "--until", "2026-12-28", "--roots", str(tmp_path), "--neon-usage", str(neon_db), "--t3-state", str(t3_db), "--json", check=False)
+    assert p28.returncode == 1
+    d28 = json.loads(p28.stdout)
+    g28 = {g["kind"]: g for g in d28["gaps"]}
+    assert g28["missing_neon_usage_turns"]["count"] == 1
+    assert g28["missing_neon_usage_turns"]["tokens"] == 550
+    assert d28["diagnostics"]["t3_log_coverage"]["neon"]["missing_ids"] == ["n-mid-28"]
+
+    # Without --neon-usage, Neon turns are not measured and must not be flagged as missing_neon_usage_turns
+    p_no_neon = run_cli("--since", "2026-12-27", "--until", "2026-12-27", "--roots", str(tmp_path), "--t3-state", str(t3_db), "--json")
+    assert all(g["kind"] != "missing_neon_usage_turns" for g in json.loads(p_no_neon.stdout)["gaps"])
+
+
+def test_final_2_codex_t3_header_and_prefer_t3_task_text(tmp_path):
+    hdr = '[T3 Code: the agent in T3 thread "11111111-2222-3333-4444-555555555555" sent this message, not the user.]'
+    launch_own = "Launch: v1 bead=wk-rev1 kind=review need=review advised=none tool=unknown at=2026-12-27T05:00Z why=advice id=0a1b2c3d"
+    # Parent session on wk-par9 spawns review child cx-rev1
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "parent.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-par", "source": "cli"}, "2026-12-27T09:00:00Z"),
+            codex_event("turn_context", {"turn_id": "tp1", "model": "gpt-6.3-astra"}, "2026-12-27T09:00:00Z"),
+            codex_event("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "bead=wk-par9"}]}, "2026-12-27T09:00:01Z"),
+            codex_event("response_item", {"type": "function_call", "name": "delegate_task", "call_id": "c1", "arguments": "{}"}, "2026-12-27T09:00:02Z"),
+            codex_event("response_item", {"type": "function_call_output", "call_id": "c1", "output": json.dumps({"childThreadId": "cx-rev1"})}, "2026-12-27T09:00:03Z"),
+            codex_event("token_usage_record", {"session_id": "cx-par", "thread_id": "cx-par", "turn_id": "tp1", "response_id": "rp1", "model": "gpt-6.3-astra", "usage": codex_usage(100, 0, 0)}, "2026-12-27T09:00:05Z"),
+        ],
+    )
+    # 2a. Codex review child with exact T3 header above role sentence + Review: bead=wk-rev1 + Launch:
+    #     Without --t3-state, MUST strip exact header and link directly to wk-rev1 (NOT parent's wk-par9!).
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "child_hdr.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-rev1", "source": {"subagent": {"thread_spawn": {"parent_thread_id": "cx-par"}}}}, "2026-12-27T09:01:00Z"),
+            codex_event("turn_context", {"turn_id": "tr1", "model": "gpt-6.3-astra"}, "2026-12-27T09:01:00Z"),
+            codex_event(
+                "response_item",
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"{hdr}\n\nAct as the review sub-agent for this task.\nReview: bead=wk-rev1 round=1\n{launch_own}"}]},
+                "2026-12-27T09:01:01Z",
+            ),
+            codex_event("token_usage_record", {"session_id": "cx-rev1", "thread_id": "cx-rev1", "turn_id": "tr1", "response_id": "rr1", "model": "gpt-6.3-astra", "usage": codex_usage(200, 0, 0)}, "2026-12-27T09:01:05Z"),
+        ],
+    )
+    # 2b. Lookalike headers must NOT be stripped!
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "lookalike.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-fake", "source": "cli"}, "2026-12-27T09:10:00Z"),
+            codex_event("turn_context", {"turn_id": "tf1", "model": "gpt-6.3-astra"}, "2026-12-27T09:10:00Z"),
+            codex_event(
+                "response_item",
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": '[T3 Code: note with space "a b" sent this message]\nAct as the review sub-agent for this task.\nReview: bead=wk-fake1'}]},
+                "2026-12-27T09:10:01Z",
+            ),
+            codex_event("token_usage_record", {"session_id": "cx-fake", "thread_id": "cx-fake", "turn_id": "tf1", "response_id": "rf1", "model": "gpt-6.3-astra", "usage": codex_usage(130, 0, 0)}, "2026-12-27T09:10:05Z"),
+            codex_event("turn_context", {"turn_id": "tf2", "model": "gpt-6.3-astra"}, "2026-12-27T09:20:00Z"),
+            codex_event(
+                "response_item",
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": '[T3 Code: the agent in T3 thread "has space" sent this message, not the user.]\nAct as the review sub-agent for this task.\nReview: bead=wk-fake2'}]},
+                "2026-12-27T09:20:01Z",
+            ),
+            codex_event("token_usage_record", {"session_id": "cx-fake", "thread_id": "cx-fake", "turn_id": "tf2", "response_id": "rf2", "model": "gpt-6.3-astra", "usage": codex_usage(140, 0, 0)}, "2026-12-27T09:20:05Z"),
+        ],
+    )
+    # 2c. Codex turn where log text has no header/item, but --t3-state records the exact run user message -> preferred!
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "t3_pref.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-t3p", "source": "cli"}, "2026-12-27T09:30:00Z"),
+            codex_event("turn_context", {"turn_id": "tt1", "model": "gpt-6.3-astra"}, "2026-12-27T09:30:00Z"),
+            codex_event("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Wrapped preamble\nLine 2\nLine 3\nReview: bead=wk-wrong"}]}, "2026-12-27T09:30:01Z"),
+            codex_event("token_usage_record", {"session_id": "cx-t3p", "thread_id": "cx-t3p", "turn_id": "tt1", "response_id": "rt1", "model": "gpt-6.3-astra", "usage": codex_usage(160, 0, 0)}, "2026-12-27T09:30:05Z"),
+        ],
+    )
+
+    # Without --t3-state: cx-rev1 links to wk-rev1 via exact T3 header stripping; lookalikes & cx-t3p stay unassigned
+    d_no_t3 = run_json(tmp_path)
+    assert d_no_t3["items"]["wk-rev1"]["tokens"]["total"] == 200
+    assert d_no_t3["items"]["wk-rev1"]["via_parent_tokens"] == 0
+    assert d_no_t3["items"]["wk-par9"]["tokens"]["total"] == 100  # did NOT steal cx-rev1!
+    assert "wk-fake1" not in d_no_t3["items"] and "wk-fake2" not in d_no_t3["items"]
+    assert d_no_t3["unassigned"]["tokens"]["total"] == 130 + 140 + 160
+
+    # With --t3-state: cx-t3p gets its certain T3 run message ("Review: bead=wk-t3own")!
+    t3_db = tmp_path / "t3_pref.sqlite"
+    conn = sqlite3.connect(str(t3_db))
+    conn.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, role TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, provider_turn_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, child_thread_id TEXT, provider_thread_id TEXT, origin TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT NOT NULL, payload_json TEXT NOT NULL)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT NOT NULL, run_attempt_id TEXT, started_at TEXT, completed_at TEXT, status TEXT, payload_json TEXT)")
+    conn.execute("CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL)")
+    conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-t3p', '{}')")
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-t3p', 'th-t3p', 'codex', ?)", (json.dumps({"nativeThreadRef": {"nativeId": "cx-t3p"}}),))
+    conn.execute("INSERT INTO orchestration_v2_projection_run_attempts VALUES ('ra-1', 'run-t3p-1')")
+    conn.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('pturn-1', 'th-t3p', 'pt-t3p', 'ra-1', '2026-12-27T09:30:00Z', '2026-12-27T09:30:06Z', 'completed', ?)", (json.dumps({"nativeTurnRef": {"nativeId": "tt1"}}),))
+    conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('msg-1', 'th-t3p', 'run-t3p-1', 'user', '2026-12-27T09:30:00Z', ?)", (json.dumps({"text": "Act as the review sub-agent for this task.\nReview: bead=wk-t3own round=1"}),))
+    conn.commit()
+    conn.close()
+
+    d_t3 = run_json(tmp_path, "--t3-state", str(t3_db), "--allow-gaps")
+    assert d_t3["items"]["wk-t3own"]["tokens"]["total"] == 160
+    assert d_t3["items"]["wk-rev1"]["tokens"]["total"] == 200
+    assert "wk-fake1" not in d_t3["items"] and "wk-fake2" not in d_t3["items"]
+
+
+def test_final_3_codex_fork_replayed_history_ignored_and_parent_applies(tmp_path):
+    launch_par = "Launch: v1 bead=wk-par1 kind=build need=routine advised=none tool=unknown at=2026-12-27T08:00Z why=advice id=0a1b2c3d"
+    # Parent session: Turn 0 launched for wk-par1; Turn 1 works on wk-par2 and spawns cx-fork-sub
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "par.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-par", "source": "cli"}, "2026-12-27T08:00:00Z"),
+            codex_event("turn_context", {"turn_id": "tp0", "model": "gpt-6.3-astra"}, "2026-12-27T08:00:00Z"),
+            codex_event("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": launch_par}]}, "2026-12-27T08:00:01Z"),
+            codex_event("token_usage_record", {"session_id": "cx-par", "thread_id": "cx-par", "turn_id": "tp0", "response_id": "rp0", "model": "gpt-6.3-astra", "usage": codex_usage(100, 0, 0)}, "2026-12-27T08:00:05Z"),
+            codex_event("turn_context", {"turn_id": "tp1", "model": "gpt-6.3-astra"}, "2026-12-27T08:10:00Z"),
+            codex_event("response_item", {"type": "custom_tool_call", "name": "exec", "input": "bd update wk-par2 --claim"}, "2026-12-27T08:10:01Z"),
+            codex_event("response_item", {"type": "function_call", "name": "spawn_agent", "call_id": "sp1", "arguments": "{}"}, "2026-12-27T08:10:02Z"),
+            codex_event("response_item", {"type": "function_call_output", "call_id": "sp1", "output": json.dumps({"agent_id": "cx-fork-sub"})}, "2026-12-27T08:10:03Z"),
+            codex_event("token_usage_record", {"session_id": "cx-par", "thread_id": "cx-par", "turn_id": "tp1", "response_id": "rp1", "model": "gpt-6.3-astra", "usage": codex_usage(120, 0, 0)}, "2026-12-27T08:10:05Z"),
+        ],
+    )
+    # 3a. Forked subagent with replayed parent Launch: (wk-par1) in lines 2..4
+    #     Its own turn (line 5+, no item in text) MUST ignore replayed history and inherit wk-par2 via_parent!
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "fork_sub.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-fork-sub", "forked_from_id": "cx-par", "subagent_history_start_ordinal": 4, "timestamp": "2026-12-27T08:10:03Z", "source": {"subagent": {"thread_spawn": {"parent_thread_id": "cx-par"}}}}, "2026-12-27T08:10:03Z"),
+            codex_event("turn_context", {"turn_id": "tp0", "model": "gpt-6.3-astra"}, "2026-12-27T08:10:03Z"),
+            codex_event("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": launch_par}]}, "2026-12-27T08:10:03Z"),
+            codex_event("event_msg", {"type": "token_count", "info": {"total_token_usage": codex_usage(500, 0, 0)}}, "2026-12-27T08:10:03Z"),
+            # Fork's own turn (line 5+)
+            codex_event("turn_context", {"turn_id": "tf-own", "model": "gpt-6.3-astra"}, "2026-12-27T08:10:10Z"),
+            codex_event("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Do the delegated sub-task"}]}, "2026-12-27T08:10:11Z"),
+            codex_event("token_usage_record", {"session_id": "cx-fork-sub", "thread_id": "cx-fork-sub", "turn_id": "tf-own", "response_id": "rf-sub", "model": "gpt-6.3-astra", "usage": codex_usage(300, 0, 0)}, "2026-12-27T08:10:15Z"),
+        ],
+    )
+    # 3b. Fork WITHOUT a recorded parent: replayed bd command (wk-old3) before fork_ts -> fork's own turn 1 (10s later)
+    #     MUST NOT inherit wk-old3 via 5-minute rule; fork's own turn 2 with bead=wk-own4 links to wk-own4!
+    write_jsonl(
+        tmp_path / "sessions" / "2026" / "12" / "27" / "fork_nopar.jsonl",
+        [
+            codex_event("session_meta", {"id": "cx-fork-nopar", "forked_from_id": "cx-par", "timestamp": "2026-12-27T09:00:00Z", "source": "cli"}, "2026-12-27T09:00:00Z"),
+            codex_event("turn_context", {"turn_id": "tp0", "model": "gpt-6.3-astra"}, "2026-12-27T08:59:50Z"),
+            codex_event("response_item", {"type": "custom_tool_call", "name": "exec", "input": "bd update wk-old3 --claim"}, "2026-12-27T08:59:52Z"),
+            # Own turn 1 (10s later, no item) -> MUST NOT use 5m rule from replayed parent!
+            codex_event("turn_context", {"turn_id": "tn1", "model": "gpt-6.3-astra"}, "2026-12-27T09:00:05Z"),
+            codex_event("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue from here"}]}, "2026-12-27T09:00:05Z"),
+            codex_event("token_usage_record", {"session_id": "cx-fork-nopar", "thread_id": "cx-fork-nopar", "turn_id": "tn1", "response_id": "rfn1", "model": "gpt-6.3-astra", "usage": codex_usage(200, 0, 0)}, "2026-12-27T09:00:10Z"),
+            # Own turn 2 with its own evidence -> wk-own4
+            codex_event("turn_context", {"turn_id": "tn2", "model": "gpt-6.3-astra"}, "2026-12-27T09:10:00Z"),
+            codex_event("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "bead=wk-own4\nNow do my own task"}]}, "2026-12-27T09:10:01Z"),
+            codex_event("token_usage_record", {"session_id": "cx-fork-nopar", "thread_id": "cx-fork-nopar", "turn_id": "tn2", "response_id": "rfn2", "model": "gpt-6.3-astra", "usage": codex_usage(150, 0, 0)}, "2026-12-27T09:10:05Z"),
+        ],
+    )
+
+    data = run_json(tmp_path)
+    assert data["items"]["wk-par1"]["tokens"]["total"] == 100
+    assert data["items"]["wk-par1"]["via_launch_line_later_turn_tokens"] == 0
+    assert data["items"]["wk-par2"]["tokens"]["total"] == 120 + 300
+    assert data["items"]["wk-par2"]["via_parent_tokens"] == 300
+    assert data["items"]["wk-own4"]["tokens"]["total"] == 150
+    assert "wk-old3" not in data["items"]
+    assert data["unassigned"]["tokens"]["total"] == 200
+    assert data["several"]["tokens"]["total"] == 0
+
+
+def test_final_4_fenced_code_blocks_ignored_including_first_line(tmp_path):
+    launch_fake = "Launch: v1 bead=wk-cb4 kind=build need=routine advised=none tool=unknown at=2026-12-27T05:00Z why=advice id=0a1b2c3d"
+    write_jsonl(
+        tmp_path / "projects" / "demo" / "fences.jsonl",
+        [
+            # Backtick fence opening on line 1
+            claude_user("```\nbead=wk-cb1\n```", "2026-12-27T08:00:00Z", uuid="u1"),
+            claude_asst("2026-12-27T08:00:05Z", msg_id="m1", input_tokens=100, output_tokens=0, cache_read=0),
+            # Tilde fence opening on line 1
+            claude_user("~~~text\nReview: bead=wk-cb2\n~~~", "2026-12-27T08:15:00Z", uuid="u2"),
+            claude_asst("2026-12-27T08:15:05Z", msg_id="m2", input_tokens=110, output_tokens=0, cache_read=0),
+            # Role sentence on line 1, backtick fence on line 2, bead= on line 3
+            claude_user("Act as the review sub-agent for this task.\n```markdown\nbead=wk-cb3\n```", "2026-12-27T08:30:00Z", uuid="u3"),
+            claude_asst("2026-12-27T08:30:05Z", msg_id="m3", input_tokens=120, output_tokens=0, cache_read=0),
+            # 4-backtick fence opening on line 1 containing a Launch: line
+            claude_user(f"````\n{launch_fake}\n````", "2026-12-27T08:45:00Z", uuid="u4"),
+            claude_asst("2026-12-27T08:45:05Z", msg_id="m4", input_tokens=130, output_tokens=0, cache_read=0),
+            # Real bead= on line 1 followed by fenced code block -> still counts!
+            claude_user("bead=wk-real9\n```\nbead=wk-cb5\n```", "2026-12-27T09:00:00Z", uuid="u5"),
+            claude_asst("2026-12-27T09:00:05Z", msg_id="m5", input_tokens=140, output_tokens=0, cache_read=0),
+        ],
+    )
+    data = run_json(tmp_path)
+    assert set(data["items"].keys()) == {"wk-real9"}
+    assert data["items"]["wk-real9"]["tokens"]["total"] == 140
+    assert data["unassigned"]["tokens"]["total"] == 100 + 110 + 120 + 130
+    assert data["several"]["tokens"]["total"] == 0
+
+
+def test_final_3_fork_ordinal_never_drops_a_usage_record(tmp_path):
+    day = tmp_path / "sessions" / "2026" / "12" / "27"
+
+    def record(rid: str, turn: str, ts: str, tokens: int) -> dict:
+        return codex_event("token_usage_record", {"turn_id": turn, "response_id": rid, "model": "gpt-6.3-astra", "usage": codex_usage(tokens, 0, 0, 0)}, ts)
+
+    write_jsonl(day / "a-parent.jsonl", [
+        codex_event("session_meta", {"id": "cx-par", "source": "cli"}, "2026-12-27T10:00:00Z"),
+        codex_event("turn_context", {"turn_id": "p1", "model": "gpt-6.3-astra"}, "2026-12-27T10:00:01Z"),
+        record("r-parent", "p1", "2026-12-27T10:00:02Z", 100),
+    ])
+    write_jsonl(day / "b-fork.jsonl", [
+        codex_event("session_meta", {"id": "cx-fork", "source": "cli", "forked_from_id": "cx-par", "subagent_history_start_ordinal": 50, "timestamp": "2026-12-27T11:00:00Z"}, "2026-12-27T11:00:00Z"),
+        codex_event("event_msg", {"type": "user_message", "message": "bead=wk-copied"}, "2026-12-27T11:00:01Z"),
+        record("r-parent", "p1", "2026-12-27T11:00:02Z", 100),
+        record("r-new", "f1", "2026-12-27T11:00:03Z", 30),
+    ])
+    data = run_json(tmp_path)
+    assert data["total"]["tokens"]["total"] == 130
+    assert "wk-copied" not in data["items"]
+    assert data["unassigned"]["tokens"]["total"] == 130

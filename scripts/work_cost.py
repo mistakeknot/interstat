@@ -58,11 +58,27 @@ LAUNCH_LINE_RE = re.compile(
     r"why=(?P<why>advice|mk-asked|review-rule|plan-full|own-choice) id=(?P<id>[0-9a-f]{8})"
 )
 LAUNCH_ROLE_RE = re.compile(r"Act as the [a-z]+ sub-agent for this task\.")
+T3_HEADER_RE = re.compile(
+    r"^\[T3 Code: (?:"
+    r'the agent in T3 thread "[A-Za-z0-9._:%-]+" sent this message, not the user\.'
+    r'|scheduled task "[A-Za-z0-9._:%-]+" sent this prompt, not the user typing in this chat\.'
+    r"|this message came through T3 Code's tools, not from the user typing in this chat\."
+    r")\]$"
+)
+FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 LAUNCH_TOP = 6
 HEREDOC_RE = re.compile(r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_]+))")
 BD_GLOBAL_VAL_FLAGS = {"--actor", "--db", "--config", "--format", "-C", "--dir", "--host", "--port"}
 BD_WORD_RE = re.compile(r"\bbd(?:-hub)?\b")
 SHELL_TOOLS = {"Bash", "bash", "shell", "exec", "exec_command"}
+KNOWN_LIMITS_TEXT = (
+    "Known limits:\n"
+    "- a finished Codex turn without any usage can go unnoticed when other turns of its session have usage;\n"
+    "- in some Codex forks with paged history, new usage can be taken for copied usage;\n"
+    "- the same reply in two files with different counts keeps the first file's count;\n"
+    "- some incomplete Claude usage fields and cache-write durations pass without a warning;\n"
+    "- a log that can't be looked up during the search for files may be missed when T3's check isn't used."
+)
 
 
 class TotalsMismatchError(RuntimeError):
@@ -89,6 +105,7 @@ class Turn:
     start_ts: dt.datetime | None = None
     end_ts: dt.datetime | None = None
     launch_bead: str | None = None
+    unreadable_launch: bool = False
     fixed_ids: set[str] = field(default_factory=set)
     bd_ids: set[str] = field(default_factory=set)
     direct_label: str | None = None
@@ -189,17 +206,42 @@ def lookup_pricing(model: str | None) -> dict | None:
     return PRICING.get(m.group("base")) if m else None
 
 
+def _top_lines_with_fence(text: str) -> list[tuple[str, bool]]:
+    """Return non-empty lines with fenced-block flag, skipping one exact leading T3 header."""
+    out: list[tuple[str, bool]] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for raw in text.splitlines():
+        if fence_char is None:
+            m = FENCE_OPEN_RE.match(raw)
+            if m and (m.group(1)[0] == "~" or "`" not in m.group(2)):
+                fence_char, fence_len = m.group(1)[0], len(m.group(1))
+                in_fence = True
+            else:
+                in_fence = False
+        else:
+            in_fence = True
+            if re.fullmatch(rf"[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*", raw):
+                fence_char, fence_len = None, 0
+        if raw.strip():
+            out.append((raw.rstrip(), in_fence))
+    if out and not out[0][1] and T3_HEADER_RE.fullmatch(out[0][0]):
+        out = out[1:]
+    return out
+
+
 def parse_launch_ticket(text: str) -> tuple[str, dict[str, str]]:
     """Return (state, fields) matching launch-report's ticket()."""
-    lines = [x.rstrip() for x in text.splitlines() if x.strip()]
-    if lines and LAUNCH_ROLE_RE.fullmatch(lines[0]):
-        lines = lines[1:]
-    if lines and lines[0].startswith("Review:"):
-        lines = lines[1:]
-    if not lines or not lines[0].startswith("Launch:"):
-        return ("ticket in the wrong place", {}) if any(LAUNCH_LINE_RE.fullmatch(x.strip()) for x in lines[:LAUNCH_TOP]) else ("no ticket", {})
-    found = LAUNCH_LINE_RE.fullmatch(lines[0])
-    if not found or (len(lines) > 1 and lines[1].startswith("Launch:")):
+    items = _top_lines_with_fence(text)
+    if items and not items[0][1] and LAUNCH_ROLE_RE.fullmatch(items[0][0]):
+        items = items[1:]
+    if items and not items[0][1] and items[0][0].startswith("Review:"):
+        items = items[1:]
+    if not items or items[0][1] or not items[0][0].startswith("Launch:"):
+        wrong = any(not f and LAUNCH_LINE_RE.fullmatch(x.strip()) for x, f in items[:LAUNCH_TOP])
+        return ("ticket in the wrong place", {}) if wrong else ("no ticket", {})
+    found = LAUNCH_LINE_RE.fullmatch(items[0][0])
+    if not found or (len(items) > 1 and not items[1][1] and items[1][0].startswith("Launch:")):
         return "unreadable ticket", {}
     return "matched", found.groupdict()
 
@@ -209,12 +251,15 @@ def apply_task_text(turn: Turn, text: str, ctx: ScanContext) -> None:
         return
     state, fields = parse_launch_ticket(text)
     if state == "unreadable ticket":
-        ctx.diag["unreadable_launch_lines"] += 1
+        if not turn.unreadable_launch:
+            turn.unreadable_launch = True
+            ctx.diag["unreadable_launch_lines"] += 1
     elif state == "matched" and (ctx.allowed is None or fields["bead"] in ctx.allowed):
         turn.launch_bead = fields["bead"]
-    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
-    for ln in (lines[:3] if (lines and LAUNCH_ROLE_RE.fullmatch(lines[0])) else lines[:2]):
-        if not ln.startswith("Launch:"):
+    items = _top_lines_with_fence(text)
+    limit = 3 if (items and not items[0][1] and LAUNCH_ROLE_RE.fullmatch(items[0][0])) else 2
+    for ln, in_fence in items[:limit]:
+        if not in_fence and not ln.startswith("Launch:"):
             m = ctx.top_bead_re.match(ln)
             if m and (ctx.allowed is None or m.group("id") in ctx.allowed):
                 turn.fixed_ids.add(m.group("id"))
@@ -558,7 +603,20 @@ def parse_codex_file(path: Path, ctx: ScanContext, root_key: str | None = None) 
                 ts_info = src["subagent"].get("thread_spawn")
                 if isinstance(ts_info, dict) and isinstance(ts_info.get("parent_thread_id"), str):
                     sess.parent_session_id = ts_info["parent_thread_id"]
-        elif etype == "turn_context":
+            continue
+        before_fork = bool(forked_from_id) and fork_ts is not None and ts is not None and ts < fork_ts
+        replayed = before_fork or (bool(forked_from_id) and replay_end_line is not None and ln <= replay_end_line)
+        # The ordinal isn't always a line number in this file, so a usage record is never dropped
+        # because of it: its response ID already keeps a copied reply from counting twice.
+        if replayed and (before_fork or etype != "token_usage_record"):
+            # Replayed parent history gives no evidence and no usage,
+            # but advances prev_total so post-fork running-total deltas stay exact.
+            if etype == "event_msg" and pl.get("type") == "token_count" and isinstance(pl.get("info"), dict):
+                tot = pl["info"].get("total_token_usage")
+                if isinstance(tot, dict) and _valid_codex_usage(tot):
+                    prev_total = {k: int(tot.get(k, 0) or 0) for k in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens")}
+            continue
+        if etype == "turn_context":
             tid = pl.get("turn_id") if isinstance(pl.get("turn_id"), str) and pl.get("turn_id") else None
             _, t = ensure_turn(tid, ts, ln)
             if isinstance(pl.get("model"), str) and pl["model"]:
@@ -575,7 +633,6 @@ def parse_codex_file(path: Path, ctx: ScanContext, root_key: str | None = None) 
                     sess.subagent_turn_by_child[pl["item"]["agent_thread_id"]] = t_idx
             elif ev == "token_count" and isinstance(pl.get("info"), dict):
                 tot, last = pl["info"].get("total_token_usage"), pl["info"].get("last_token_usage")
-                replayed = bool(forked_from_id) and ((replay_end_line is not None and ln <= replay_end_line) or (fork_ts is not None and ts is not None and ts < fork_ts))
                 delta, dkey, state = None, f"tc:{path}:{ln}", "valid"
                 if isinstance(tot, dict):
                     if not _valid_codex_usage(tot):
@@ -594,8 +651,6 @@ def parse_codex_file(path: Path, ctx: ScanContext, root_key: str | None = None) 
                 elif isinstance(last, dict):
                     state, delta, dkey = ("valid" if _valid_codex_usage(last) else "invalid"), last, f"tcl:{sess.session_id}:{ln}"
                 else:
-                    continue
-                if replayed:
                     continue
                 t_idx, t = ensure_turn(None, ts, ln)
                 t.has_any_usage = True
@@ -1015,6 +1070,8 @@ def format_text(report: dict, *, item_filter: str | None = None) -> str:
     cov = diag.get("t3_log_coverage", {})
     if cov.get("checked"):
         parts = [f"{p}={cov[p]['missing_sessions']}/{cov[p]['t3_sessions']} missing" for p in ("claude", "codex")]
+        if "neon" in cov:
+            parts.append(f"neon={cov['neon']['missing_turns']}/{cov['neon']['t3_turns']} missing turns")
         excl = f" (excluded {diag['t3_excluded_no_reply_turns']} no-reply turns: {diag['t3_excluded_no_reply_reason']})" if diag.get("t3_excluded_no_reply_turns") else ""
         lines.append("T3 log coverage: " + ", ".join(parts) + excl)
     if diag.get("neon_data_ends_at") and diag.get("neon_ended_before_window"):
@@ -1030,7 +1087,7 @@ def format_text(report: dict, *, item_filter: str | None = None) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, epilog=KNOWN_LIMITS_TEXT, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", required=True, help="Start ISO date/timestamp (must be >= 2026-12-27)")
     ap.add_argument("--until", help="End ISO date/timestamp (inclusive)")
     ap.add_argument("--roots", nargs="+", type=Path, help="Log roots (default: ~/.claude ~/.codex + $CLAUDE_CONFIG_DIR/$CODEX_HOME)")

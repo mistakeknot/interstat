@@ -118,3 +118,10 @@ What it does not cover:
   and never enters item costs or totals checks).
 - Models without an exact or known price: their tokens are shown, their cost is
   `"unknown"` (never 0), and overall cost is marked incomplete.
+
+Known limits:
+- a finished Codex turn without any usage can go unnoticed when other turns of its session have usage;
+- in some Codex forks with paged history, new usage can be taken for copied usage;
+- the same reply in two files with different counts keeps the first file's count;
+- some incomplete Claude usage fields and cache-write durations pass without a warning;
+- a log that can't be looked up during the search for files may be missed when T3's check isn't used.
