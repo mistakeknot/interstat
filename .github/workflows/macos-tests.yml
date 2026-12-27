@@ -1,0 +1,36 @@
+name: macOS tests (information only)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          python-version: "3.12"
+
+      - name: Sync test environment
+        working-directory: tests
+        run: uv sync --frozen
+
+      - name: Run tests
+        working-directory: tests
+        run: uv run --frozen pytest -q --tb=line -p no:cacheprovider --ignore=structural .
